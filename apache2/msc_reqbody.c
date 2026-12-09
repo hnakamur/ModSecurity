@@ -351,7 +351,7 @@ apr_ssize_t modsecurity_request_body_may_enable_partial_processing_for_no_files_
         if (msr->txcfg->if_limit_action == REQUEST_BODY_LIMIT_ACTION_PARTIAL) {
             adding_length -= excess;
             if (msr->txcfg->debuglog_level >= 9) {
-                msr_log(msr, 9, "%s: adding length shortened by %" APR_SIZE_T_FMT " bytes because of no_files_len limit.",
+                msr_log(msr, 9, "%s: adding length shortened by %" APR_SSIZE_T_FMT " bytes because of no_files_len limit.",
                         reqbody_processor, excess);
             }
             modsecurity_request_body_do_enable_partial_processing(msr);
