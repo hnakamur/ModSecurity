@@ -283,7 +283,7 @@ int parse_arguments(modsec_rec *msr, const char *s, apr_size_t inputlength,
         } else {
             /* parameter value */
             arg->value_origin_offset = i;
-            while ((s[i] != argument_separator) && (i < inputlength)) {
+            while ((i < inputlength) && (s[i] != argument_separator)) {
                 buf[j] = s[i];
                 j++;
                 i++;
@@ -296,7 +296,7 @@ int parse_arguments(modsec_rec *msr, const char *s, apr_size_t inputlength,
             arg->name_len = urldecode_nonstrict_inplace_ex((unsigned char *)buf, arg->name_origin_len, invalid_count, &changed);
             arg->name = apr_pstrmemdup(msr->mp, buf, arg->name_len);
 
-            if (s[i] == argument_separator) {
+            if ((i < inputlength) && (s[i] == argument_separator)) {
                 /* Empty parameter */
                 arg->value_len = 0;
                 arg->value = "";
@@ -313,7 +313,7 @@ int parse_arguments(modsec_rec *msr, const char *s, apr_size_t inputlength,
                 value = &buf[j];
             }
         }
-        else if (i < inputlength || msr->reqbody_partial_processing_enabled == 0) {
+        else {
             arg->value_len = urldecode_nonstrict_inplace_ex((unsigned char *)value, arg->value_origin_len, invalid_count, &changed);
             arg->value = apr_pstrmemdup(msr->mp, value, arg->value_len);
 
@@ -330,7 +330,7 @@ int parse_arguments(modsec_rec *msr, const char *s, apr_size_t inputlength,
     }
 
     /* the last parameter was empty */
-    if (status == 1 && msr->reqbody_partial_processing_enabled == 0) {
+    if (status == 1) {
         arg->value_len = 0;
         arg->value = "";
 
@@ -374,4 +374,3 @@ void add_argument(modsec_rec *msr, apr_table_t *arguments, msc_arg *arg)
         apr_table_addn(arguments, log_escape_nq_ex(msr->mp, arg->name, arg->name_len), (void *)arg);
     }
 }
-
