@@ -1071,7 +1071,10 @@ int multipart_complete(modsec_rec *msr, char **error_msg) {
                         && (*(msr->mpd->buf + 2 + boundary_len) == '-')
                         && (*(msr->mpd->buf + 2 + boundary_len + 1) == '-') )
                     {
-                        /* If body fits in limit and ends with final boundary plus just CR, reject it. */
+                        /* With partial processing enabled, trailing bytes after the
+                         * final boundary are expected when the inspected body was
+                         * cut. Without it, only the exact final boundary is valid.
+                         */
                         if ( (msr->mpd->allow_process_partial == 0)
                             && (buf_data_len == 2 + boundary_len + 2 + 1)
                             && (*(msr->mpd->buf + 2 + boundary_len + 2) == '\r') )
@@ -1080,27 +1083,35 @@ int multipart_complete(modsec_rec *msr, char **error_msg) {
                             return -1;
                         }
 
-                        if ((msr->mpd->crlf_state_buf_end == 2) && (msr->mpd->flag_lf_line != 1)) {
-                            msr->mpd->flag_lf_line = 1;
-                            if (msr->mpd->flag_crlf_line) {
-                                msr_log(msr, 4, "Multipart: Warning: mixed line endings used (CRLF/LF).");
-                            } else {
-                                msr_log(msr, 4, "Multipart: Warning: incorrect line endings used (LF).");
+                        /* Without partial processing, only the exact final boundary
+                         * is accepted; otherwise the final boundary is considered
+                         * missing below.
+                         */
+                        if (   (msr->mpd->allow_process_partial == 1)
+                            || (buf_data_len == 2 + boundary_len + 2) )
+                        {
+                            if ((msr->mpd->crlf_state_buf_end == 2) && (msr->mpd->flag_lf_line != 1)) {
+                                msr->mpd->flag_lf_line = 1;
+                                if (msr->mpd->flag_crlf_line) {
+                                    msr_log(msr, 4, "Multipart: Warning: mixed line endings used (CRLF/LF).");
+                                } else {
+                                    msr_log(msr, 4, "Multipart: Warning: incorrect line endings used (LF).");
+                                }
                             }
-                        }
-                        if (msr->mpd->mpp_substate_part_data_read == 0) {
-                            /* it looks like the final boundary, but it's where part data should begin */
-                            msr->mpd->flag_invalid_part = 1;
-                            msr_log(msr, 4, "Multipart: Warning: Invalid part (data contains final boundary)");
-                        }
-                        /* Looks like the final boundary - process it. */
-                        if (multipart_process_boundary(msr, 1 /* final */, error_msg) < 0) {
-                            msr->mpd->flag_error = 1;
-                            return -1;
-                        }
+                            if (msr->mpd->mpp_substate_part_data_read == 0) {
+                                /* it looks like the final boundary, but it's where part data should begin */
+                                msr->mpd->flag_invalid_part = 1;
+                                msr_log(msr, 4, "Multipart: Warning: Invalid part (data contains final boundary)");
+                            }
+                            /* Looks like the final boundary - process it. */
+                            if (multipart_process_boundary(msr, 1 /* final */, error_msg) < 0) {
+                                msr->mpd->flag_error = 1;
+                                return -1;
+                            }
 
-                        /* The payload is complete after all. */
-                        msr->mpd->is_complete = 1;
+                            /* The payload is complete after all. */
+                            msr->mpd->is_complete = 1;
+                        }
                     }
                     else if (msr->mpd->allow_process_partial == 1) {
                         if (buf_data_len >= 2 + boundary_len + 1) {

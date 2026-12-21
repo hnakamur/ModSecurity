@@ -129,6 +129,41 @@
     ),
 },
 
+# Extra data after the final boundary is rejected even with
+# SecRequestBodyLimitAction ProcessPartial, because no limit is
+# exceeded here and allow_process_partial stays 0
+{
+    type => "misc",
+    comment => "multipart parser error (extra data after final boundary)",
+    conf => qq(
+        SecRuleEngine On
+        SecDebugLog $ENV{DEBUG_LOG}
+        SecDebugLogLevel 9
+        SecRequestBodyAccess On
+        SecRequestBodyLimitAction ProcessPartial
+        SecRule REQBODY_ERROR "\@eq 1" "phase:2,log,deny,id:500171"
+    ),
+    match_log => {
+        debug => [ qr/Multipart parsing error: Multipart: Final boundary missing\./, 1 ],
+    },
+    match_response => {
+        status => qr/^403$/,
+    },
+    request => new HTTP::Request(
+        POST => "http://$ENV{SERVER_NAME}:$ENV{SERVER_PORT}/test.txt",
+        [
+            "Content-Type" => "multipart/form-data; boundary=---------------------------69343412719991675451336310646",
+        ],
+        normalize_raw_request_data(
+            q(
+                -----------------------------69343412719991675451336310646
+                Content-Disposition: form-data; name="a"
+
+                1
+                -----------------------------69343412719991675451336310646--xyz),
+        ),
+    ),
+},
 # Should work with a boundary of "boundary"
 {
     type => "misc",
