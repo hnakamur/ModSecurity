@@ -601,9 +601,20 @@ static int multipart_process_part_data(modsec_rec *msr, char **error_msg) {
         }
 
         if (msr->mpd->reserve[0] != 0) {
-            value_part->data = apr_palloc(msr->mp, len);
-            memcpy(value_part->data, &(msr->mpd->reserve[1]), msr->mpd->reserve[0]);
-            memcpy(value_part->data + msr->mpd->reserve[0], msr->mpd->buf, len - msr->mpd->reserve[0]);
+            unsigned int reserve_len = (unsigned int)msr->mpd->reserve[0];
+
+            if (reserve_len > (unsigned int)len) {
+                reserve_len = (unsigned int)len;
+            }
+
+            value_part->data = apr_palloc(msr->mp, len + 1);
+            if (reserve_len > 0) {
+                memcpy(value_part->data, &(msr->mpd->reserve[1]), reserve_len);
+            }
+            if ((unsigned int)len > reserve_len) {
+                memcpy(value_part->data + reserve_len, msr->mpd->buf, len - reserve_len);
+            }
+            value_part->data[len] = '\0';
 
             value_part->length = len;
             msr->mpd->mpp->length += value_part->length;
