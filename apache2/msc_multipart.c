@@ -274,8 +274,8 @@ static int multipart_process_part_header(modsec_rec *msr, char **error_msg) {
     }
 
     /* The buffer is data so increase the data length counter. */
-    len = modsecurity_request_body_may_enable_partial_processing_for_no_files_length(msr, len, "MULTIPART");
-    msr->msc_reqbody_no_files_length += len;
+    int counted_len = modsecurity_request_body_may_enable_partial_processing_for_no_files_length(msr, len, "MULTIPART");
+    msr->msc_reqbody_no_files_length += counted_len;
 
     if (len > 1) {
         if (msr->mpd->buf[len - 2] == '\r') {
