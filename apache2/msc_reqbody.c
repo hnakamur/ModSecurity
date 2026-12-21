@@ -328,8 +328,10 @@ void modsecurity_request_body_do_enable_partial_processing(modsec_rec *msr) {
         msr_log(msr, 4, "XML: Allow partial processing of request body");
     }
     else if (strcmp(msr->msc_reqbody_processor, "JSON") == 0) {
+#ifdef WITH_YAJL
         json_allow_partial_values(msr);
         msr_log(msr, 4, "JSON: Allow partial processing of request body");
+#endif
     }
     else if (strcmp(msr->msc_reqbody_processor, "URLENCODED") == 0) {
         msr_log(msr, 4, "URLENCODED: Allow partial processing of request body");
