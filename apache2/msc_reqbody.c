@@ -548,8 +548,9 @@ apr_status_t modsecurity_request_body_store(modsec_rec *msr,
             msr_log(msr, 1, "%s", *error_msg);
         }
 
-        /* Under ProcessPartial the body past the limit is not inspected,
-         * but it is not treated as a parsing error.
+        /* With ProcessPartial the body past the limit is not inspected.
+         * The truncation stays rule-visible through REQBODY_TRUNCATED so
+         * rules can detect or block such requests.
          */
 
         if ((msr->txcfg->is_enabled == MODSEC_ENABLED) && (msr->txcfg->if_limit_action == REQUEST_BODY_LIMIT_ACTION_REJECT)) {
@@ -815,8 +816,9 @@ apr_status_t modsecurity_request_body_end(modsec_rec *msr, char **error_msg) {
             msr_log(msr, 1, "%s", *error_msg);
         }
 
-        /* Under ProcessPartial the body past the limit is not inspected,
-         * but it is not treated as a parsing error.
+        /* With ProcessPartial the body past the limit is not inspected.
+         * The truncation stays rule-visible through REQBODY_TRUNCATED so
+         * rules can detect or block such requests.
          */
 
         if ((msr->txcfg->is_enabled == MODSEC_ENABLED) && (msr->txcfg->if_limit_action == REQUEST_BODY_LIMIT_ACTION_REJECT)) {
