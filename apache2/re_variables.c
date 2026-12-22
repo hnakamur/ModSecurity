@@ -645,7 +645,7 @@ static int var_reqbody_truncated_generate(modsec_rec *msr, msre_var *var, msre_r
         return -1;
     }
 
-    rvar->value = apr_psprintf(mptmp, "%d", msr->reqbody_no_files_length_limit_exceeded);
+    rvar->value = apr_psprintf(mptmp, "%d", msr->reqbody_partial_processing_enabled);
     rvar->value_len = strlen(rvar->value);
     apr_table_addn(vartab, rvar->name, (void *)rvar);
 

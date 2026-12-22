@@ -279,7 +279,13 @@ struct modsec_rec {
     unsigned int         if_started_forwarding;
 
     apr_size_t           reqbody_length;
+    /* The inspected part of the body is shorter than the body: partial
+     * processing was enabled because the body ran past a limit and
+     * SecRequestBodyLimitAction is ProcessPartial. Exposed to rules as
+     * REQBODY_TRUNCATED.
+     */
     unsigned int         reqbody_partial_processing_enabled;
+    /* The request body no files data ran past SecRequestBodyNoFilesLimit. */
     unsigned int         reqbody_no_files_length_limit_exceeded;
 
     apr_bucket_brigade  *of_brigade;
