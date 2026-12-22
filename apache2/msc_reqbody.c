@@ -324,7 +324,6 @@ void modsecurity_request_body_do_enable_partial_processing(modsec_rec *msr) {
         msr_log(msr, 4, "Multipart: Allow partial processing of request body");
     }
     else if (strcmp(msr->msc_reqbody_processor, "XML") == 0) {
-        msr->xml->allow_ill_formed = 1;
         msr_log(msr, 4, "XML: Allow partial processing of request body");
     }
     else if (strcmp(msr->msc_reqbody_processor, "JSON") == 0) {
