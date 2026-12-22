@@ -690,3 +690,32 @@
 		'a=0123456789ABC&TAIL_AFTER_LIMIT',
 	),
 },
+{
+	type => "config",
+	comment => "DetectionOnly + SecRequestBodyLimitAction Reject (urlencoded, >NoFilesLimit, whole body is still forwarded)",
+	conf => qq(
+		SecRuleEngine DetectionOnly
+		SecDebugLog $ENV{DEBUG_LOG}
+		SecDebugLogLevel 9
+		SecRequestBodyAccess On
+		SecStreamInBodyInspection On
+		SecRequestBodyLimitAction Reject
+		SecRequestBodyNoFilesLimit 16
+		SecRequestBodyLimit 32768
+		SecRule STREAM_INPUT_BODY "TAIL_AFTER_LIMIT" "id:'200007',phase:2,t:none,log,msg:'full body reached the stream'"
+	),
+	match_log => {
+		error => [ qr/(?s)(?=.*full body reached the stream)(?=.*Request body no files data length is larger than the configured limit \(16\)\.)/, 10 ],
+	},
+	match_response => {
+		status => qr/^200$/,
+	},
+	request => new HTTP::Request(
+		POST => "http://$ENV{SERVER_NAME}:$ENV{SERVER_PORT}/test.txt",
+		[
+			"Content-Type" => "application/x-www-form-urlencoded",
+			"Content-Length" => "32",
+		],
+		'a=0123456789ABC&TAIL_AFTER_LIMIT',
+	),
+},
