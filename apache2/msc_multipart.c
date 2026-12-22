@@ -273,7 +273,11 @@ static int multipart_process_part_header(modsec_rec *msr, char **error_msg) {
         }
     }
 
-    /* The buffer is data so increase the data length counter. */
+    /* The buffer is data so increase the data length counter.
+     * The chunk was already truncated to the inspectable length by
+     * modsecurity_request_body_store(); the no-files limit is
+     * accounted here by the parser itself.
+     */
     int counted_len = modsecurity_request_body_may_enable_partial_processing_for_no_files_length(msr, len, "MULTIPART");
     msr->msc_reqbody_no_files_length += counted_len;
 
@@ -588,7 +592,11 @@ static int multipart_process_part_data(modsec_rec *msr, char **error_msg) {
     else if (msr->mpd->mpp->type == MULTIPART_FORMDATA) {
         value_part_t *value_part = apr_pcalloc(msr->mp, sizeof(value_part_t));
 
-        /* The buffer contains data so increase the data length counter. */
+        /* The buffer contains data so increase the data length counter.
+         * The chunk was already truncated to the inspectable length by
+         * modsecurity_request_body_store(); the no-files limit is
+         * accounted here by the parser itself.
+         */
         len = modsecurity_request_body_may_enable_partial_processing_for_no_files_length(msr,
             (MULTIPART_BUF_SIZE - msr->mpd->bufleft) + msr->mpd->reserve[0], "MULTIPART");
         msr->msc_reqbody_no_files_length += len;

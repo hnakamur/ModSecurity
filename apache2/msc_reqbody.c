@@ -340,7 +340,10 @@ void modsecurity_request_body_do_enable_partial_processing(modsec_rec *msr) {
 
 /**
  * Enable partial processing if no_files_len exceeds limit and action is ProcessPartial.
- * Returns maybe adjusted adding_length.
+ * Returns the length that may be inspected by the request body processor,
+ * which is the full adding_length unless the request body limit or the
+ * no-files limit is reached under ProcessPartial. The full length must
+ * still be stored/forwarded.
  */
 apr_ssize_t modsecurity_request_body_may_enable_partial_processing_for_no_files_length(modsec_rec *msr,
     apr_ssize_t adding_length, const char *reqbody_processor)
@@ -351,15 +354,79 @@ apr_ssize_t modsecurity_request_body_may_enable_partial_processing_for_no_files_
     if (excess > 0) {
         msr->reqbody_no_files_length_limit_exceeded = 1;
         if (msr->txcfg->if_limit_action == REQUEST_BODY_LIMIT_ACTION_PARTIAL) {
-            adding_length -= excess;
             if (msr->txcfg->debuglog_level >= 9) {
-                msr_log(msr, 9, "%s: adding length shortened by %" APR_SSIZE_T_FMT " bytes because of no_files_len limit.",
+                msr_log(msr, 9, "%s: %" APR_SSIZE_T_FMT " bytes are not inspected because of no_files_len limit.",
                         reqbody_processor, excess);
             }
             modsecurity_request_body_do_enable_partial_processing(msr);
+            adding_length -= excess;
+            if (adding_length < 0) {
+                adding_length = 0;
+            }
         }
     }
     return adding_length;
+}
+
+/**
+ * Returns the length that may be inspected by a request body processor.
+ * Under ProcessPartial the inspected length stops at the request body
+ * limit and at the no-files limit; the full chunk is still stored and
+ * forwarded to the backend.
+ */
+apr_size_t modsecurity_request_body_may_inspect_length(modsec_rec *msr,
+    apr_size_t length, const char *reqbody_processor)
+{
+    apr_size_t inspect_length = length;
+
+    /* Check the request body limit. The current chunk is not counted
+     * in reqbody_length yet (it is added after this call).
+     */
+    apr_ssize_t excess = (apr_ssize_t)msr->reqbody_length + (apr_ssize_t)inspect_length
+                         - (apr_ssize_t)msr->txcfg->reqbody_limit;
+    if (excess > 0) {
+        if (msr->txcfg->debuglog_level >= 9) {
+            msr_log(msr, 9, "%s: %" APR_SSIZE_T_FMT " bytes are not inspected because of reqbody_limit.",
+                    reqbody_processor, excess);
+        }
+        inspect_length -= excess;
+        if ((apr_ssize_t)inspect_length < 0) {
+            inspect_length = 0;
+        }
+    }
+
+    return (apr_size_t)modsecurity_request_body_may_enable_partial_processing_for_no_files_length(msr,
+        (apr_ssize_t)inspect_length, reqbody_processor);
+}
+
+/**
+ * Returns the length that may be inspected by the MULTIPART processor.
+ * Only the request body limit applies here; the no-files limit is
+ * accounted by the parser itself. The full chunk is still stored and
+ * forwarded to the backend.
+ */
+apr_size_t modsecurity_request_body_may_inspect_length_for_multipart(modsec_rec *msr,
+    apr_size_t length)
+{
+    apr_size_t inspect_length = length;
+
+    /* Check the request body limit. The current chunk is not counted
+     * in reqbody_length yet (it is added after this call).
+     */
+    apr_ssize_t excess = (apr_ssize_t)msr->reqbody_length + (apr_ssize_t)inspect_length
+                         - (apr_ssize_t)msr->txcfg->reqbody_limit;
+    if (excess > 0) {
+        if (msr->txcfg->debuglog_level >= 9) {
+            msr_log(msr, 9, "MULTIPART: %" APR_SSIZE_T_FMT " bytes are not inspected because of reqbody_limit.",
+                    excess);
+        }
+        inspect_length -= excess;
+        if ((apr_ssize_t)inspect_length < 0) {
+            inspect_length = 0;
+        }
+    }
+
+    return inspect_length;
 }
 
 /**
@@ -400,8 +467,15 @@ apr_status_t modsecurity_request_body_store(modsec_rec *msr,
              * be updated by the multipart parser.
              */
 
+            /* Under ProcessPartial the parser only sees the data up to
+             * the request body limit; the full chunk is still stored
+             * and forwarded below. The no-files limit is accounted by
+             * the parser itself.
+             */
+            apr_size_t inspect_length = modsecurity_request_body_may_inspect_length_for_multipart(msr, length);
+
             /* Process data as multipart/form-data. */
-            if (multipart_process_chunk(msr, data, length, &my_error_msg) < 0) {
+            if (multipart_process_chunk(msr, data, inspect_length, &my_error_msg) < 0) {
                 *error_msg = apr_psprintf(msr->mp, "Multipart parsing error: %s", my_error_msg);
                 msr->msc_reqbody_error = 1;
                 msr->msc_reqbody_error_msg = *error_msg;
@@ -409,12 +483,15 @@ apr_status_t modsecurity_request_body_store(modsec_rec *msr,
             }
         }
         else if (strcmp(msr->msc_reqbody_processor, "XML") == 0) {
-            /* Increase per-request data length counter. */
-            length = modsecurity_request_body_may_enable_partial_processing_for_no_files_length(msr, length, "XML");
-            msr->msc_reqbody_no_files_length += length;
+            /* Increase per-request data length counter with the length
+             * that may be inspected; the full chunk is still stored
+             * and forwarded below.
+             */
+            apr_size_t inspect_length = modsecurity_request_body_may_inspect_length(msr, length, "XML");
+            msr->msc_reqbody_no_files_length += inspect_length;
 
             /* Process data as XML. */
-            if (xml_process_chunk(msr, data, length, &my_error_msg) < 0) {
+            if (xml_process_chunk(msr, data, inspect_length, &my_error_msg) < 0) {
                 *error_msg = apr_psprintf(msr->mp, "XML parsing error: %s", my_error_msg);
                 msr->msc_reqbody_error = 1;
                 msr->msc_reqbody_error_msg = *error_msg;
@@ -422,13 +499,16 @@ apr_status_t modsecurity_request_body_store(modsec_rec *msr,
             }
         }
         else if (strcmp(msr->msc_reqbody_processor, "JSON") == 0) {
-            /* Increase per-request data length counter. */
-            length = modsecurity_request_body_may_enable_partial_processing_for_no_files_length(msr, length, "JSON");
-            msr->msc_reqbody_no_files_length += length;
+            /* Increase per-request data length counter with the length
+             * that may be inspected; the full chunk is still stored
+             * and forwarded below.
+             */
+            apr_size_t inspect_length = modsecurity_request_body_may_inspect_length(msr, length, "JSON");
+            msr->msc_reqbody_no_files_length += inspect_length;
 
             /* Process data as JSON. */
 #ifdef WITH_YAJL
-            if (json_process_chunk(msr, data, length, &my_error_msg) < 0) {
+            if (json_process_chunk(msr, data, inspect_length, &my_error_msg) < 0) {
                 *error_msg = apr_psprintf(msr->mp, "JSON parsing error: %s", my_error_msg);
                 msr->msc_reqbody_error = 1;
                 msr->msc_reqbody_error_msg = *error_msg;
@@ -442,11 +522,13 @@ apr_status_t modsecurity_request_body_store(modsec_rec *msr,
 #endif
         }
         else if (strcmp(msr->msc_reqbody_processor, "URLENCODED") == 0) {
-            /* Increase per-request data length counter. */
-            length = modsecurity_request_body_may_enable_partial_processing_for_no_files_length(msr, length, "URLENCODED");
-            msr->msc_reqbody_no_files_length += length;
-
-            /* Do nothing else, URLENCODED processor does not support streaming. */
+            /* Increase per-request data length counter with the length
+             * that may be inspected; the full chunk is still stored
+             * and forwarded below. The arguments are parsed at the end
+             * of the body from the stored buffer.
+             */
+            apr_size_t inspect_length = modsecurity_request_body_may_inspect_length(msr, length, "URLENCODED");
+            msr->msc_reqbody_no_files_length += inspect_length;
         }
         else {
             *error_msg = apr_psprintf(msr->mp, "Unknown request body processor: %s",
@@ -455,8 +537,8 @@ apr_status_t modsecurity_request_body_store(modsec_rec *msr,
         }
     } else if (msr->txcfg->reqbody_buffering != REQUEST_BODY_FORCEBUF_OFF) {
         /* Increase per-request data length counter if forcing buffering. */
-        length = modsecurity_request_body_may_enable_partial_processing_for_no_files_length(msr, length, "forceBuf");
-        msr->msc_reqbody_no_files_length += length;
+        apr_size_t inspect_length = modsecurity_request_body_may_inspect_length(msr, length, "forceBuf");
+        msr->msc_reqbody_no_files_length += inspect_length;
     }
 
     /* Check that we are not over the request body no files limit. */
@@ -467,11 +549,12 @@ apr_status_t modsecurity_request_body_store(modsec_rec *msr,
             msr_log(msr, 1, "%s", *error_msg);
         }
 
-        if (msr->txcfg->if_limit_action == REQUEST_BODY_LIMIT_ACTION_REJECT) {
-            msr->msc_reqbody_error = 1;
-        }
+        /* Under ProcessPartial the body past the limit is not inspected,
+         * but it is not treated as a parsing error.
+         */
 
         if ((msr->txcfg->is_enabled == MODSEC_ENABLED) && (msr->txcfg->if_limit_action == REQUEST_BODY_LIMIT_ACTION_REJECT)) {
+            msr->msc_reqbody_error = 1;
             return -5;
         }
     }
@@ -733,11 +816,12 @@ apr_status_t modsecurity_request_body_end(modsec_rec *msr, char **error_msg) {
             msr_log(msr, 1, "%s", *error_msg);
         }
 
-        if (msr->txcfg->if_limit_action == REQUEST_BODY_LIMIT_ACTION_REJECT) {
-            msr->msc_reqbody_error = 1;
-        }
+        /* Under ProcessPartial the body past the limit is not inspected,
+         * but it is not treated as a parsing error.
+         */
 
         if ((msr->txcfg->is_enabled == MODSEC_ENABLED) && (msr->txcfg->if_limit_action == REQUEST_BODY_LIMIT_ACTION_REJECT)) {
+            msr->msc_reqbody_error = 1;
             return -5;
         }
     }

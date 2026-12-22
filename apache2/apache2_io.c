@@ -301,28 +301,21 @@ apr_status_t read_request_body(modsec_rec *msr, char **error_msg) {
             }
 
             if (msr->reqbody_length + buflen > (apr_size_t)msr->txcfg->reqbody_limit) {
-                msr->reqbody_length_limit_exceeded = 1;
                 if (msr->txcfg->if_limit_action == REQUEST_BODY_LIMIT_ACTION_PARTIAL) {
-                    buflen = (apr_size_t)msr->txcfg->reqbody_limit - msr->reqbody_length;
+                    /* ProcessPartial keeps inspecting only up to the limit,
+                     * but the whole bucket is still stored and forwarded.
+                     */
+                    apr_size_t inspected_buflen = (apr_size_t)msr->txcfg->reqbody_limit - msr->reqbody_length;
                     if (msr->txcfg->debuglog_level >= 9) {
-                        msr_log(msr, 9, "Input filter: Bucket type %s shortened by %" APR_SIZE_T_FMT " bytes because of reqbody_limit and ProcessPartial.",
-                                bucket->type->name, (apr_size_t)msr->txcfg->reqbody_limit - msr->reqbody_length);
+                        msr_log(msr, 9, "Input filter: Bucket type %s exceeds reqbody_limit with ProcessPartial, "
+                                "%" APR_SIZE_T_FMT " bytes are not inspected.",
+                                bucket->type->name, buflen - inspected_buflen);
                     }
 
                     finished_reading = 1;
                     modsecurity_request_body_do_enable_partial_processing(msr);
                 }
             }
-            if (msr->reqbody_no_files_length_limit_exceeded) {
-                if (msr->txcfg->debuglog_level >= 9) {
-                    msr_log(msr, 9, "Input filter: Bucket type %s skip storing because of no_files_limit and ProcessPartial.",
-                            bucket->type->name);
-                }
-                buflen = 0;
-                finished_reading = 1;
-            }
-
-            msr->reqbody_length += buflen;
 
             if (buflen != 0) {
                 int rcbs = modsecurity_request_body_store(msr, buf, buflen, error_msg);
@@ -335,6 +328,17 @@ apr_status_t read_request_body(modsec_rec *msr, char **error_msg) {
                         return HTTP_INTERNAL_SERVER_ERROR;
                     }
                 }
+            }
+
+            /* Count only the inspected part of the body; the rest is
+             * stored and forwarded but not inspected.
+             */
+            if (msr->reqbody_length + buflen > (apr_size_t)msr->txcfg->reqbody_limit
+                && msr->txcfg->if_limit_action == REQUEST_BODY_LIMIT_ACTION_PARTIAL)
+            {
+                msr->reqbody_length = (apr_size_t)msr->txcfg->reqbody_limit;
+            } else {
+                msr->reqbody_length += buflen;
             }
 
             if (APR_BUCKET_IS_EOS(bucket)) {

@@ -1890,7 +1890,7 @@
 		SecRule ARGS_NAMES "bad_name" "id:'200002',phase:2,t:none,deny
 	),
 	match_response => {
-		status => qr/^200$/,
+		status => qr/^403$/,
 	},
 	request => new HTTP::Request(
 		POST => "http://$ENV{SERVER_NAME}:$ENV{SERVER_PORT}/test.txt",
@@ -1968,7 +1968,7 @@
 		SecRule ARGS_NAMES "bad_name" "id:'200002',phase:2,t:none,deny
 	),
 	match_response => {
-		status => qr/^200$/,
+		status => qr/^403$/,
 	},
 	request => new HTTP::Request(
 		POST => "http://$ENV{SERVER_NAME}:$ENV{SERVER_PORT}/test.txt",
@@ -2046,7 +2046,7 @@
 		SecRule ARGS "bad_value" "id:'200002',phase:2,t:none,deny
 	),
 	match_response => {
-		status => qr/^200$/,
+		status => qr/^403$/,
 	},
 	request => new HTTP::Request(
 		POST => "http://$ENV{SERVER_NAME}:$ENV{SERVER_PORT}/test.txt",

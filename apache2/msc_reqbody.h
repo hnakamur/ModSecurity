@@ -20,5 +20,9 @@
 void DSOLOCAL modsecurity_request_body_do_enable_partial_processing(modsec_rec *msr);
 apr_ssize_t DSOLOCAL modsecurity_request_body_may_enable_partial_processing_for_no_files_length(modsec_rec *msr,
     apr_ssize_t adding_length, const char *reqbody_processor);
+apr_size_t DSOLOCAL modsecurity_request_body_may_inspect_length(modsec_rec *msr,
+    apr_size_t length, const char *reqbody_processor);
+apr_size_t DSOLOCAL modsecurity_request_body_may_inspect_length_for_multipart(modsec_rec *msr,
+    apr_size_t length);
 
 #endif
