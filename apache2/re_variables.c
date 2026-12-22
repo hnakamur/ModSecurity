@@ -630,6 +630,28 @@ static int var_reqbody_error_generate(modsec_rec *msr, msre_var *var, msre_rule 
     return 1;
 }
 
+/* REQBODY_TRUNCATED */
+
+static int var_reqbody_truncated_generate(modsec_rec *msr, msre_var *var, msre_rule *rule,
+    apr_table_t *vartab, apr_pool_t *mptmp)
+{
+    assert(msr != NULL);
+    assert(var != NULL);
+    assert(vartab != NULL);
+    assert(mptmp != NULL);
+    msre_var *rvar = apr_pmemdup(mptmp, var, sizeof(msre_var));
+    if (!rvar) {
+        msr_log(msr, 1, "REQBODY_TRUNCATED: Memory allocation error");
+        return -1;
+    }
+
+    rvar->value = apr_psprintf(mptmp, "%d", msr->reqbody_no_files_length_limit_exceeded);
+    rvar->value_len = strlen(rvar->value);
+    apr_table_addn(vartab, rvar->name, (void *)rvar);
+
+    return 1;
+}
+
 /* REQBODY_ERROR_MSG */
 
 static int var_reqbody_error_msg_generate(modsec_rec *msr, msre_var *var,
@@ -3957,6 +3979,17 @@ void msre_engine_register_default_variables(msre_engine *engine) {
         0, 0,
         NULL,
         var_reqbody_error_generate,
+        VAR_DONT_CACHE, /* dynamic */
+        PHASE_REQUEST_BODY
+    );
+
+    /* REQBODY_TRUNCATED */
+    msre_engine_variable_register(engine,
+        "REQBODY_TRUNCATED",
+        VAR_SIMPLE,
+        0, 0,
+        NULL,
+        var_reqbody_truncated_generate,
         VAR_DONT_CACHE, /* dynamic */
         PHASE_REQUEST_BODY
     );

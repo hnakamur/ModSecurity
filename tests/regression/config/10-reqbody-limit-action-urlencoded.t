@@ -657,7 +657,35 @@
 		POST => "http://$ENV{SERVER_NAME}:$ENV{SERVER_PORT}/test.txt",
 		[
 			"Content-Type" => "application/x-www-form-urlencoded",
-			"Content-Length" => "33",
+			"Content-Length" => "32",
+		],
+		'a=0123456789ABC&TAIL_AFTER_LIMIT',
+	),
+},
+{
+	type => "config",
+	comment => "SecRequestBodyLimitAction ProcessPartial (urlencoded, >NoFilesLimit, REQBODY_TRUNCATED is set)",
+	conf => qq(
+		SecRuleEngine On
+		SecDebugLog $ENV{DEBUG_LOG}
+		SecDebugLogLevel 9
+		SecRequestBodyAccess On
+		SecRequestBodyLimitAction ProcessPartial
+		SecRequestBodyNoFilesLimit 16
+		SecRequestBodyLimit 32768
+		SecRule REQBODY_TRUNCATED "\@eq 1" "id:'200008',phase:2,t:none,log,deny,status:403,msg:'request body was truncated'"
+	),
+	match_log => {
+		error => [ qr/request body was truncated/, 1 ],
+	},
+	match_response => {
+		status => qr/^403$/,
+	},
+	request => new HTTP::Request(
+		POST => "http://$ENV{SERVER_NAME}:$ENV{SERVER_PORT}/test.txt",
+		[
+			"Content-Type" => "application/x-www-form-urlencoded",
+			"Content-Length" => "32",
 		],
 		'a=0123456789ABC&TAIL_AFTER_LIMIT',
 	),
