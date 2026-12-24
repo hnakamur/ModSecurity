@@ -663,30 +663,36 @@ static int multipart_process_part_data(modsec_rec *msr, char **error_msg) {
         msr->msc_reqbody_no_files_length += len;
 
         /* add this part to the list of parts */
+        if (len > 0) {
 
-        /* remember where we started */
-        if (msr->mpd->mpp->length == 0) {
-            msr->mpd->mpp->offset = msr->mpd->buf_offset;
-        }
+            /* remember where we started */
+            if (msr->mpd->mpp->length == 0) {
+                msr->mpd->mpp->offset = msr->mpd->buf_offset;
+            }
 
-        if (msr->mpd->reserve[0] != 0) {
-            value_part->data = apr_palloc(msr->mp, len);
-            memcpy(value_part->data, &(msr->mpd->reserve[1]), msr->mpd->reserve[0]);
-            memcpy(value_part->data + msr->mpd->reserve[0], msr->mpd->buf, len - msr->mpd->reserve[0]);
+            if (msr->mpd->reserve[0] != 0) {
+                value_part->data = apr_palloc(msr->mp, len);
+                if (len >= msr->mpd->reserve[0]) {
+                    memcpy(value_part->data, &(msr->mpd->reserve[1]), msr->mpd->reserve[0]);
+                    memcpy(value_part->data + msr->mpd->reserve[0], msr->mpd->buf, len - msr->mpd->reserve[0]);
+                } else {
+                    memcpy(value_part->data, &(msr->mpd->reserve[1]), len);
+                }
 
-            value_part->length = len;
-            msr->mpd->mpp->length += value_part->length;
-        } else {
-            value_part->length = len;
-            value_part->data = apr_pstrmemdup(msr->mp, msr->mpd->buf, value_part->length);
-            msr->mpd->mpp->length += value_part->length;
-        }
+                value_part->length = len;
+                msr->mpd->mpp->length += value_part->length;
+            } else {
+                value_part->length = len;
+                value_part->data = apr_pstrmemdup(msr->mp, msr->mpd->buf, value_part->length);
+                msr->mpd->mpp->length += value_part->length;
+            }
 
-        *(value_part_t **)apr_array_push(msr->mpd->mpp->value_parts) = value_part;
+            *(value_part_t **)apr_array_push(msr->mpd->mpp->value_parts) = value_part;
 
-        if (msr->txcfg->debuglog_level >= 9) {
-            msr_log(msr, 9, "Multipart: Added data to variable: %s",
-                log_escape_nq_ex(msr->mp, value_part->data, value_part->length));
+            if (msr->txcfg->debuglog_level >= 9) {
+                msr_log(msr, 9, "Multipart: Added data to variable: %s",
+                    log_escape_nq_ex(msr->mp, value_part->data, value_part->length));
+            }
         }
     }
     else {
