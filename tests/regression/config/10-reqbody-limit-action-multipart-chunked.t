@@ -764,7 +764,7 @@
 	),
 	match_log => {
 		error => [ qr/Check values for test: RE 0, BQ 0, BW 0, DB 0, DA 0, HF 0, LF 0, SM 0, IQ 0, IP 0, IH 0, FL 0, UB 0/, 1],
-		debug => [ qr/Input filter: Completed receiving request body \(length 32768\)\./, 1],
+		debug => [ qr/Enable partial processing of request body longer than SecRequestBodyLimit \(32768\)\./, 1],
 	},
 	match_response => {
 		status => qr/^200$/,
@@ -830,7 +830,7 @@
 	),
 	match_log => {
 		error => [ qr/Check values for test: RE 0, BQ 0, BW 0, DB 0, DA 0, HF 0, LF 0, SM 0, IQ 0, IP 0, IH 0, FL 0, UB 0/, 1],
-		debug => [ qr/Input filter: Completed receiving request body \(length 32768\)\./, 1],
+		debug => [ qr/Enable partial processing of request body longer than SecRequestBodyLimit \(32768\)\./, 1],
 	},
 	match_response => {
 		status => qr/^403$/,
@@ -896,7 +896,7 @@
 	),
 	match_log => {
 		error => [ qr/Check values for test: RE 0, BQ 0, BW 0, DB 0, DA 0, HF 0, LF 0, SM 0, IQ 0, IP 0, IH 0, FL 0, UB 0/, 1],
-		debug => [ qr/Input filter: Completed receiving request body \(length 32768\)\./, 1],
+		debug => [ qr/Enable partial processing of request body longer than SecRequestBodyLimit \(32768\)\./, 1],
 	},
 	match_response => {
 		status => qr/^403$/,

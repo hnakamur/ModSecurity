@@ -371,7 +371,24 @@ apr_status_t modsecurity_request_body_store(modsec_rec *msr,
     assert(msr != NULL);
     assert(error_msg != NULL);
     apr_status_t rc;
+    apr_size_t processing_length = length;
     *error_msg = NULL;
+
+    if (msr->reqbody_processed_length + length > (apr_size_t)msr->txcfg->reqbody_limit) {
+        msr->reqbody_length_limit_exceeded = 1;
+        if (msr->txcfg->if_limit_action == REQUEST_BODY_LIMIT_ACTION_PARTIAL) {
+            processing_length = (apr_size_t)msr->txcfg->reqbody_limit - msr->reqbody_processed_length;
+            if (msr->txcfg->debuglog_level >= 9 && msr->reqbody_partial_processing_enabled == 0) {
+                msr_log(msr, 9, "Enable partial processing of request body longer than SecRequestBodyLimit (%ld).", msr->txcfg->reqbody_limit);
+            }
+
+            modsecurity_request_body_do_enable_partial_processing(msr);
+        }
+    }
+    if (processing_length == 0) {
+        return 0;
+    }
+    msr->reqbody_processed_length += processing_length;
 
     /* If we have a processor for this request body send
      * data to it first (but only if it did not report an
@@ -384,7 +401,7 @@ apr_status_t modsecurity_request_body_store(modsec_rec *msr,
 
         if (metadata != NULL) {
             if (   (metadata->process != NULL)
-                && (metadata->process(msr, data, length, &my_error_msg) < 0))
+                && (metadata->process(msr, data, processing_length, &my_error_msg) < 0))
             {
                 *error_msg = apr_psprintf(msr->mp,
                                           "%s parsing error: %s",
@@ -397,12 +414,12 @@ apr_status_t modsecurity_request_body_store(modsec_rec *msr,
         }
         // TODO: All these below need to be registered in the same way as above
         else if (strcmp(msr->msc_reqbody_processor, "MULTIPART") == 0) {
-            /* The per-request data length counter will
+            /* The per-request data processing_length counter will
              * be updated by the multipart parser.
              */
 
             /* Process data as multipart/form-data. */
-            if (multipart_process_chunk(msr, data, length, &my_error_msg) < 0) {
+            if (multipart_process_chunk(msr, data, processing_length, &my_error_msg) < 0) {
                 *error_msg = apr_psprintf(msr->mp, "Multipart parsing error: %s", my_error_msg);
                 msr->msc_reqbody_error = 1;
                 msr->msc_reqbody_error_msg = *error_msg;
@@ -410,12 +427,12 @@ apr_status_t modsecurity_request_body_store(modsec_rec *msr,
             }
         }
         else if (strcmp(msr->msc_reqbody_processor, "XML") == 0) {
-            /* Increase per-request data length counter. */
-            length = modsecurity_request_body_may_enable_partial_processing_for_no_files_length(msr, length, "XML");
-            msr->msc_reqbody_no_files_length += length;
+            /* Increase per-request data processing_length counter. */
+            processing_length = modsecurity_request_body_may_enable_partial_processing_for_no_files_length(msr, processing_length, "XML");
+            msr->msc_reqbody_no_files_length += processing_length;
 
             /* Process data as XML. */
-            if (xml_process_chunk(msr, data, length, &my_error_msg) < 0) {
+            if (xml_process_chunk(msr, data, processing_length, &my_error_msg) < 0) {
                 *error_msg = apr_psprintf(msr->mp, "XML parsing error: %s", my_error_msg);
                 msr->msc_reqbody_error = 1;
                 msr->msc_reqbody_error_msg = *error_msg;
@@ -423,13 +440,13 @@ apr_status_t modsecurity_request_body_store(modsec_rec *msr,
             }
         }
         else if (strcmp(msr->msc_reqbody_processor, "JSON") == 0) {
-            /* Increase per-request data length counter. */
-            length = modsecurity_request_body_may_enable_partial_processing_for_no_files_length(msr, length, "JSON");
-            msr->msc_reqbody_no_files_length += length;
+            /* Increase per-request data processing_length counter. */
+            processing_length = modsecurity_request_body_may_enable_partial_processing_for_no_files_length(msr, processing_length, "JSON");
+            msr->msc_reqbody_no_files_length += processing_length;
 
             /* Process data as JSON. */
 #ifdef WITH_YAJL
-            if (json_process_chunk(msr, data, length, &my_error_msg) < 0) {
+            if (json_process_chunk(msr, data, processing_length, &my_error_msg) < 0) {
                 *error_msg = apr_psprintf(msr->mp, "JSON parsing error: %s", my_error_msg);
                 msr->msc_reqbody_error = 1;
                 msr->msc_reqbody_error_msg = *error_msg;
@@ -443,9 +460,9 @@ apr_status_t modsecurity_request_body_store(modsec_rec *msr,
 #endif
         }
         else if (strcmp(msr->msc_reqbody_processor, "URLENCODED") == 0) {
-            /* Increase per-request data length counter. */
-            length = modsecurity_request_body_may_enable_partial_processing_for_no_files_length(msr, length, "URLENCODED");
-            msr->msc_reqbody_no_files_length += length;
+            /* Increase per-request data processing_length counter. */
+            processing_length = modsecurity_request_body_may_enable_partial_processing_for_no_files_length(msr, processing_length, "URLENCODED");
+            msr->msc_reqbody_no_files_length += processing_length;
 
             /* Do nothing else, URLENCODED processor does not support streaming. */
         }
@@ -455,14 +472,14 @@ apr_status_t modsecurity_request_body_store(modsec_rec *msr,
             return -1;
         }
     } else if (msr->txcfg->reqbody_buffering != REQUEST_BODY_FORCEBUF_OFF) {
-        /* Increase per-request data length counter if forcing buffering. */
-        length = modsecurity_request_body_may_enable_partial_processing_for_no_files_length(msr, length, "forceBuf");
-        msr->msc_reqbody_no_files_length += length;
+        /* Increase per-request data processing_length counter if forcing buffering. */
+        processing_length = modsecurity_request_body_may_enable_partial_processing_for_no_files_length(msr, processing_length, "forceBuf");
+        msr->msc_reqbody_no_files_length += processing_length;
     }
 
     /* Check that we are not over the request body no files limit. */
     if (msr->reqbody_no_files_length_limit_exceeded) {
-        *error_msg = apr_psprintf(msr->mp, "Request body no files data length is larger than the "
+        *error_msg = apr_psprintf(msr->mp, "Request body no files data processing_length is larger than the "
             "configured limit (%ld).", msr->txcfg->reqbody_no_files_limit);
         if (msr->txcfg->debuglog_level >= 1) {
             msr_log(msr, 1, "%s", *error_msg);
@@ -489,11 +506,11 @@ apr_status_t modsecurity_request_body_store(modsec_rec *msr,
 
     /* Store data. */
     if (msr->msc_reqbody_storage == MSC_REQBODY_MEMORY) {
-        rc = modsecurity_request_body_store_memory(msr, data, length, error_msg);
+        rc = modsecurity_request_body_store_memory(msr, data, processing_length, error_msg);
     }
     else
         if (msr->msc_reqbody_storage == MSC_REQBODY_DISK) {
-        rc = modsecurity_request_body_store_disk(msr, data, length, error_msg);
+        rc = modsecurity_request_body_store_disk(msr, data, processing_length, error_msg);
     }
     else {
         /* Should never happen. */

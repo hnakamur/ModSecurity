@@ -1212,6 +1212,7 @@
 		SecRule ARGS "bad_value" "id:'200003',phase:2,t:none,deny"
 	),
 	match_log => {
+		error => [ qr/JSON parser error: parse error: premature EOF/, 1 ],
 		debug => [ qr/Adding JSON argument 'b' with value 'value'|JSON support was not enabled/, 1 ],
 		-debug => [ qr/JSON: Allow partial processing of request body|JSON support was not enabled/, 1 ],
 	},
