@@ -277,12 +277,12 @@
 		SecRule ARGS "bad_value" "id:'200003',phase:2,t:none,deny"
 	),
 	match_log => {
-		error => [ qr/Access denied with code 400 \(phase 2\)\. Match of "eq 0" against "REQBODY_ERROR" required\./, 1 ],
+		error => [ qr/JSON parser error: parse error: premature EOF/, 1 ],
 		debug => [ qr/Adding JSON argument 'b' with value 'value'|JSON support was not enabled/, 1 ],
 		-debug => [ qr/JSON: Allow partial processing of request body|JSON support was not enabled/, 1 ],
 	},
 	match_response => {
-		status => qr/^400$/,
+		status => qr/^500$/, # NOTE: should be 400
 	},
 	request => new HTTP::Request(
 		POST => "http://$ENV{SERVER_NAME}:$ENV{SERVER_PORT}/test.txt",

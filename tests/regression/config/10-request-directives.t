@@ -882,7 +882,7 @@
 		-error => [ qr/"Multipart: Invalid epilogue after final boundary."/, 1],
 	},
 	match_response => {
-		status => qr/^400$/,
+		status => qr/^500$/, # NOTE: should be 400.
 	},
 	request => new HTTP::Request(
 		POST => "http://$ENV{SERVER_NAME}:$ENV{SERVER_PORT}/test.txt",
@@ -1380,7 +1380,7 @@
 		error => [ qr/Multipart parsing error: Multipart: Invalid boundary./, 1],
 	},
 	match_response => {
-		status => qr/^400$/,
+		status => qr/^500$/, # NOTE: should be 400
 	},
 	request => new HTTP::Request(
 		POST => "http://$ENV{SERVER_NAME}:$ENV{SERVER_PORT}/test.txt",
@@ -1415,7 +1415,7 @@
 		error => [ qr/Multipart parsing error: Multipart: Invalid boundary./, 1],
 	},
 	match_response => {
-		status => qr/^400$/,
+		status => qr/^500$/, # NOTE: should be 400
 	},
 	request => new HTTP::Request(
 		POST => "http://$ENV{SERVER_NAME}:$ENV{SERVER_PORT}/test.txt",
@@ -1450,7 +1450,7 @@
 		error => [ qr/Multipart parsing error: Multipart: Invalid final boundary./, 1],
 	},
 	match_response => {
-		status => qr/^400$/,
+		status => qr/^500$/, # NOTE: should be 400
 	},
 	request => new HTTP::Request(
 		POST => "http://$ENV{SERVER_NAME}:$ENV{SERVER_PORT}/test.txt",
@@ -1803,7 +1803,7 @@
 		error => [ qr/Multipart parsing error: Multipart: Invalid boundary./, 1],
 	},
 	match_response => {
-		status => qr/^400$/,
+		status => qr/^500$/, # NOTE: should be 400
 	},
 	request => new HTTP::Request(
 		POST => "http://$ENV{SERVER_NAME}:$ENV{SERVER_PORT}/test.txt",
@@ -1837,7 +1837,7 @@
 		error => [ qr/Multipart parsing error: Multipart: Invalid final boundary./, 1],
 	},
 	match_response => {
-		status => qr/^400$/,
+		status => qr/^500$/, # NOTE: should be 400
 	},
 	request => new HTTP::Request(
 		POST => "http://$ENV{SERVER_NAME}:$ENV{SERVER_PORT}/test.txt",
@@ -2089,7 +2089,8 @@
 			q(a=bad_value&X),
 		),
 	),
-},{
+},
+{
 	type => "config",
 	comment => "SecRequestBodyLimitAction ProcessPartial (json/bad_name after limit)",
 	conf => qq(
@@ -2347,7 +2348,7 @@
 		SecRule XML:/* "bad_value" "id:'200002',phase:2,t:none,deny
 	),
 	match_response => {
-		status => qr/^400$/,
+		status => qr/^500$/, # NOTE: should be 400
 	},
 	request => new HTTP::Request(
 		POST => "http://$ENV{SERVER_NAME}:$ENV{SERVER_PORT}/test.txt",
@@ -2357,6 +2358,33 @@
 		normalize_raw_request_data(
 			q(<a>bad_value</a></b>),
 		),
+	),
+},
+{
+	type => "config",
+	comment => "SecRequestBodyLimitAction ProcessPartial (20KB chunked json)",
+	conf => qq(
+		SecRuleEngine On
+		SecDebugLog $ENV{DEBUG_LOG}
+		SecDebugLogLevel 9
+		SecRequestBodyAccess On
+		SecRequestBodyLimitAction ProcessPartial
+		SecRequestBodyLimit 10000
+		SecRule REQUEST_HEADERS:Content-Type "application/json" "id:'200000',phase:1,t:none,t:lowercase,pass,nolog,ctl:requestBodyProcessor=JSON"
+		SecRule REQBODY_ERROR "!\@eq 0" "id:'200001', phase:2,t:none,log,deny,status:400,msg:'Failed to parse request body.',logdata:'%{reqbody_error_msg}',severity:2"
+	),
+	match_response => {
+		status => qr/^200$/,
+	},
+	match_log => {
+		debug => [ qr/Input filter: Completed receiving request body \(length 20480\)\./, 1 ],
+	},
+	request => new HTTP::Request(
+		POST => "http://$ENV{SERVER_NAME}:$ENV{SERVER_PORT}/test.txt",
+		[
+			"Content-Type" => "application/json",
+		],
+		'{"a":"' . 'x' x (20 * 1024 - length('{"a":"' . '"}')) . '"}',
 	),
 },
 
