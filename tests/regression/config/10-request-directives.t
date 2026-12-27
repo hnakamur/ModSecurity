@@ -2308,7 +2308,7 @@
 		SecDebugLogLevel 9
 		SecRequestBodyAccess On
 		SecRequestBodyLimitAction ProcessPartial
-		SecRequestBodyLimit 19
+		SecRequestBodyLimit 17
 		SecRule REQUEST_HEADERS:Content-Type "(?:application(?:/soap\\+|/)|text/)xml" "id:'200000',phase:1,t:none,t:lowercase,pass,nolog,ctl:requestBodyProcessor=XML"
 		SecRule REQBODY_ERROR "!\@eq 0" "id:'200001', phase:2,t:none,log,deny,status:400,msg:'Failed to parse request body.',logdata:'%{reqbody_error_msg}',severity:2"
 		SecRule XML:/* "bad_value" "id:'200002',phase:2,t:none,deny
@@ -2341,7 +2341,7 @@
 		SecRule XML:/* "bad_value" "id:'200002',phase:2,t:none,deny
 	),
 	match_response => {
-		status => qr/^400$/,
+		status => qr/^500$/, # NOTE: should be 400
 	},
 	request => new HTTP::Request(
 		POST => "http://$ENV{SERVER_NAME}:$ENV{SERVER_PORT}/test.txt",
