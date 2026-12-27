@@ -649,7 +649,7 @@ int json_complete(modsec_rec *msr, char **error_msg) {
 
     /* Wrap up the parsing process */
     msr->json->status = yajl_complete_parse(msr->json->handle);
-    if (msr->json->status == yajl_status_ok) {
+    if (msr->json->status == yajl_status_ok && !msr->reqbody_partial_processing_enabled) {
         /* yajl_complete_parse() ends the input with a space. A string that
          * follows the complete top-level value and is never closed, e.g.
          * {}"abc, takes the space in, so yajl still waits for the rest of
