@@ -80,7 +80,7 @@ msre_var *generate_single_var(modsec_rec *msr, msre_var *var, apr_array_header_t
     }
 
     /* Copy the value so that we can transform it in place. */
-    rvar->value = apr_pstrndup(mptmp, rvar->value, rvar->value_len);
+    rvar->value = apr_pstrmemdup(mptmp, rvar->value, rvar->value_len);
 
     /* Transform rvar in a loop. */
     for (i = 0; i < tfn_arr->nelts; i++) {
@@ -142,7 +142,7 @@ apr_table_t *generate_multi_var(modsec_rec *msr, msre_var *var, apr_array_header
         rvar = (msre_var *)telts[j].val;
 
         /* Copy the value so that we can transform it in place. */
-        rvar->value = apr_pstrndup(mptmp, rvar->value, rvar->value_len);
+        rvar->value = apr_pstrmemdup(mptmp, rvar->value, rvar->value_len);
 
         /* Transform rvar in a loop. */
         for (i = 0; i < tfn_arr->nelts; i++) {
@@ -170,16 +170,56 @@ apr_table_t *generate_multi_var(modsec_rec *msr, msre_var *var, apr_array_header
 }
 #endif
 
+static int expand_macros_internal(modsec_rec *msr, msc_string *var, msre_rule *rule,
+        apr_pool_t *mptmp, apr_pool_t *mp,
+        msre_macro_escape_fn escape_text, msre_macro_escape_fn escape_value);
+
 /**
  * Expands macros ("%{NAME}" entities) if present
  * in the given variable.
  */
 int expand_macros(modsec_rec *msr, msc_string *var, msre_rule *rule, apr_pool_t *mptmp) {
     assert(msr != NULL);
+    return expand_macros_internal(msr, var, rule, mptmp, msr->mp, NULL, NULL);
+}
+
+/**
+ * As expand_macros(), but the expanded value is also allocated from
+ * mptmp, not from the transaction pool. For values that are only needed
+ * while mptmp lives.
+ */
+int expand_macros_tmp(modsec_rec *msr, msc_string *var, msre_rule *rule, apr_pool_t *mptmp) {
+    assert(msr != NULL);
+    return expand_macros_internal(msr, var, rule, mptmp, mptmp, NULL, NULL);
+}
+
+/**
+ * As expand_macros(). When escape_text and escape_value are given, each
+ * part is escaped before the parts are joined: the text written in the
+ * rule with escape_text, the value of each macro with escape_value (with
+ * its length, it can contain NUL bytes). The result is then always a new
+ * string, also when no macro was resolved.
+ */
+int expand_macros_ex(modsec_rec *msr, msc_string *var, msre_rule *rule, apr_pool_t *mptmp,
+        msre_macro_escape_fn escape_text, msre_macro_escape_fn escape_value) {
+    assert(msr != NULL);
+    return expand_macros_internal(msr, var, rule, mptmp, msr->mp, escape_text, escape_value);
+}
+
+/**
+ * Does the work of the expand_macros*() functions. The expanded value is
+ * allocated from mp, everything else from mptmp.
+ */
+static int expand_macros_internal(modsec_rec *msr, msc_string *var, msre_rule *rule,
+        apr_pool_t *mptmp, apr_pool_t *mp,
+        msre_macro_escape_fn escape_text, msre_macro_escape_fn escape_value) {
+    assert(msr != NULL);
+    assert(mp != NULL);
     assert(msr->txcfg != NULL);
     assert(var != NULL);
     char *data = NULL;
     apr_array_header_t *arr = NULL;
+    apr_array_header_t *is_value = NULL; /* 1 for a resolved macro value, per part */
     char *p = NULL, *q = NULL, *t = NULL;
     char *text_start = NULL, *next_text_start = NULL;
     msc_string *part = NULL;
@@ -194,7 +234,8 @@ int expand_macros(modsec_rec *msr, msc_string *var, msre_rule *rule, apr_pool_t 
 
     data = apr_pstrdup(mptmp, var->value); /* IMP1 Are we modifying data anywhere? */
     arr = apr_array_make(mptmp, 16, sizeof(msc_string *));
-    if ((data == NULL)||(arr == NULL)) return -1;
+    is_value = apr_array_make(mptmp, 16, sizeof(char));
+    if ((data == NULL)||(arr == NULL)||(is_value == NULL)) return -1;
 
     text_start = next_text_start = data;
     do {
@@ -242,6 +283,7 @@ int expand_macros(modsec_rec *msr, msc_string *var, msre_rule *rule, apr_pool_t 
                 part->value_len = p - text_start;
                 part->value = apr_pstrmemdup(mptmp, text_start, part->value_len);
                 *(msc_string **)apr_array_push(arr) = part;
+                *(char *)apr_array_push(is_value) = 0;
 
                 /* Resolve the macro and add that to the array. */
                 var_resolved = msre_create_var_ex(mptmp, msr->modsecurity->msre, var_name, var_value,
@@ -254,6 +296,7 @@ int expand_macros(modsec_rec *msr, msc_string *var, msre_rule *rule, apr_pool_t 
                         part->value_len = var_generated->value_len;
                         part->value = (char *)var_generated->value;
                         *(msc_string **)apr_array_push(arr) = part;
+                        *(char *)apr_array_push(is_value) = 1;
                         if (msr->txcfg->debuglog_level >= 9) {
                             msr_log(msr, 9, "Resolved macro %%{%s%s%s} to: %s",
                                 var_name,
@@ -278,6 +321,7 @@ int expand_macros(modsec_rec *msr, msc_string *var, msre_rule *rule, apr_pool_t 
                 part->value_len = p - text_start + 1; /* len(text)+len("%") */
                 part->value = apr_pstrmemdup(mptmp, text_start, part->value_len);
                 *(msc_string **)apr_array_push(arr) = part;
+                *(char *)apr_array_push(is_value) = 0;
 
                 next_text_start = p + 1;
             }
@@ -287,6 +331,7 @@ int expand_macros(modsec_rec *msr, msc_string *var, msre_rule *rule, apr_pool_t 
             part->value = apr_pstrdup(mptmp, text_start);
             part->value_len = strlen(part->value);
             *(msc_string **)apr_array_push(arr) = part;
+            *(char *)apr_array_push(is_value) = 0;
         }
     } while (p != NULL);
 
@@ -294,7 +339,23 @@ int expand_macros(modsec_rec *msr, msc_string *var, msre_rule *rule, apr_pool_t 
      * means there was at least one macro present. Combine
      * text parts into a single string now.
      */
-    if (arr->nelts > 1) {
+    if ((arr->nelts > 1) || (escape_text != NULL && escape_value != NULL)) {
+        /* Escape the parts first, if asked to. */
+        if (escape_text != NULL && escape_value != NULL) {
+            for(i = 0; i < arr->nelts; i++) {
+                msc_string *escaped = NULL;
+                part = ((msc_string **)arr->elts)[i];
+                escaped = (msc_string *)apr_pcalloc(mptmp, sizeof(msc_string));
+                if (escaped == NULL) return -1;
+                escaped->value = ((char *)is_value->elts)[i]
+                    ? escape_value(mptmp, part->value, part->value_len)
+                    : escape_text(mptmp, part->value, part->value_len);
+                if (escaped->value == NULL) return -1;
+                escaped->value_len = strlen(escaped->value);
+                ((msc_string **)arr->elts)[i] = escaped;
+            }
+        }
+
         /* Figure out the required size for the string. */
         var->value_len = 0;
         for(i = 0; i < arr->nelts; i++) {
@@ -303,7 +364,7 @@ int expand_macros(modsec_rec *msr, msc_string *var, msre_rule *rule, apr_pool_t 
         }
 
         /* Allocate the string. */
-        var->value = apr_palloc(msr->mp, var->value_len + 1);
+        var->value = apr_palloc(mp, var->value_len + 1);
         if (var->value == NULL) return -1;
 
         /* Combine the parts. */
@@ -666,7 +727,6 @@ static apr_status_t msre_action_redirect_init(msre_engine *engine, apr_pool_t *m
     assert(actionset != NULL);
     assert(action != NULL);
     actionset->intercept_action = ACTION_REDIRECT;
-    actionset->intercept_uri = action->param;
     actionset->intercept_action_rec = action;
     return 1;
 }
@@ -676,7 +736,6 @@ static apr_status_t msre_action_redirect_execute(modsec_rec *msr, apr_pool_t *mp
 {
     assert(msr != NULL);
     assert(rule != NULL);
-    assert(rule->actionset != NULL);
     assert(action != NULL);
     msc_string *var = NULL;
 
@@ -686,7 +745,11 @@ static apr_status_t msre_action_redirect_execute(modsec_rec *msr, apr_pool_t *mp
     var->value_len = strlen(var->value);
     expand_macros(msr, var, rule, mptmp);
 
-    rule->actionset->intercept_uri = apr_pstrmemdup(msr->mp, var->value, var->value_len);
+    /* The expanded target belongs to this transaction. Keep it in the
+     * transaction, not in the rule's actionset, which all transactions
+     * (threads) share.
+     */
+    msr->intercept_uri = apr_pstrmemdup(msr->mp, var->value, var->value_len);
 
     return 1;
 }
@@ -704,7 +767,6 @@ static apr_status_t msre_action_proxy_init(msre_engine *engine, apr_pool_t *mp, 
     assert(actionset != NULL);
     assert(action != NULL);
     actionset->intercept_action = ACTION_PROXY;
-    actionset->intercept_uri = action->param;
     actionset->intercept_action_rec = action;
     return 1;
 }
@@ -728,7 +790,7 @@ static apr_status_t msre_action_proxy_execute(modsec_rec *msr, apr_pool_t *mptmp
     var->value_len = strlen(var->value);
     expand_macros(msr, var, rule, mptmp);
 
-    rule->actionset->intercept_uri = apr_pstrmemdup(msr->mp, var->value, var->value_len);
+    msr->intercept_uri = apr_pstrmemdup(msr->mp, var->value, var->value_len);
 
     return 1;
 }
@@ -1041,6 +1103,47 @@ static apr_status_t msre_action_ctl_init(msre_engine *engine, apr_pool_t *mp, ms
     return 1;
 }
 
+/**
+ * A rule runs its non-disruptive actions once for every variable it matches,
+ * so the same ctl action can run many times in one transaction. These tell
+ * whether a removal is already recorded, so that it is recorded only once:
+ * the lists are walked for every later rule (msr->removed_targets for every
+ * variable of every later rule), and duplicates only cost time and memory.
+ */
+static int ctl_rule_removal_exists(const apr_array_header_t *removed_rules,
+    const char *param)
+{
+    int i;
+
+    for (i = 0; i < removed_rules->nelts; i++) {
+        const rule_exception *re = ((rule_exception **)removed_rules->elts)[i];
+
+        if (strcmp(re->param, param) == 0) return 1;
+    }
+
+    return 0;
+}
+
+static int ctl_target_removal_exists(const apr_table_t *removed_targets,
+    int type, const char *param, const char *targets)
+{
+    const apr_array_header_t *tarr = apr_table_elts(removed_targets);
+    const apr_table_entry_t *telts = (const apr_table_entry_t *)tarr->elts;
+    int i;
+
+    for (i = 0; i < tarr->nelts; i++) {
+        const rule_exception *re = (const rule_exception *)telts[i].val;
+
+        if ((re->type == type) && (strcmp(re->param, param) == 0)
+            && (strcmp(telts[i].key, targets) == 0))
+        {
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
 static apr_status_t msre_action_ctl_execute(modsec_rec *msr, apr_pool_t *mptmp,
     msre_rule *rule, msre_action *action)
 {
@@ -1068,10 +1171,6 @@ static apr_status_t msre_action_ctl_execute(modsec_rec *msr, apr_pool_t *mptmp,
         if (strcasecmp(value, "detectiononly") == 0) {
             msr->txcfg->is_enabled = MODSEC_DETECTION_ONLY;
             msr->usercfg->is_enabled = MODSEC_DETECTION_ONLY;
-            msr->txcfg->if_limit_action = REQUEST_BODY_LIMIT_ACTION_PARTIAL;
-            msr->usercfg->if_limit_action = REQUEST_BODY_LIMIT_ACTION_PARTIAL;
-            msr->txcfg->of_limit_action = REQUEST_BODY_LIMIT_ACTION_PARTIAL;
-            msr->usercfg->of_limit_action = REQUEST_BODY_LIMIT_ACTION_PARTIAL;
         }
 
         if (msr->txcfg->debuglog_level >= 4) {
@@ -1109,6 +1208,12 @@ static apr_status_t msre_action_ctl_execute(modsec_rec *msr, apr_pool_t *mptmp,
         return 1;
     } else
     if (strcasecmp(name, "ruleRemoveById") == 0) {
+        int i;
+
+        for (i = 0; i < msr->removed_rules->nelts; i++) {
+            if (strcmp(((const char **)msr->removed_rules->elts)[i], value) == 0) return 1;
+        }
+
         *(const char **)apr_array_push(msr->removed_rules) = (const char *)apr_pstrdup(msr->mp, value);
 
         if (msr->txcfg->debuglog_level >= 4) {
@@ -1117,7 +1222,11 @@ static apr_status_t msre_action_ctl_execute(modsec_rec *msr, apr_pool_t *mptmp,
         return 1;
     } else
     if (strcasecmp(name, "ruleRemoveByTag") == 0) {
-        rule_exception *re = apr_pcalloc(msr->mp, sizeof(rule_exception));
+        rule_exception *re = NULL;
+
+        if (ctl_rule_removal_exists(msr->removed_rules_tag, value)) return 1;
+
+        re = apr_pcalloc(msr->mp, sizeof(rule_exception));
         re->type = RULE_EXCEPTION_REMOVE_TAG;
         re->param = (const char *)apr_pstrdup(msr->mp, value);
         re->param_data = msc_pregcomp(msr->mp, re->param, 0, NULL, NULL);
@@ -1135,7 +1244,11 @@ static apr_status_t msre_action_ctl_execute(modsec_rec *msr, apr_pool_t *mptmp,
         return 1;
     } else
     if (strcasecmp(name, "ruleRemoveByMsg") == 0) {
-        rule_exception *re = apr_pcalloc(msr->mp, sizeof(rule_exception));
+        rule_exception *re = NULL;
+
+        if (ctl_rule_removal_exists(msr->removed_rules_msg, value)) return 1;
+
+        re = apr_pcalloc(msr->mp, sizeof(rule_exception));
         re->type = RULE_EXCEPTION_REMOVE_MSG;
         re->param = (const char *)apr_pstrdup(msr->mp, value);
         re->param_data = msc_pregcomp(msr->mp, re->param, 0, NULL, NULL);
@@ -1317,6 +1430,7 @@ static apr_status_t msre_action_ctl_execute(modsec_rec *msr, apr_pool_t *mptmp,
             msr_log(msr, 1, "Ctl: ruleRemoveTargetById: Missing target for id \"%s\"", p1);
             return -1;
         }
+        if (ctl_target_removal_exists(msr->removed_targets, RULE_EXCEPTION_REMOVE_ID, p1, p2)) return 1;
 
         re = apr_pcalloc(msr->mp, sizeof(rule_exception));
         if (re == NULL) {
@@ -1347,6 +1461,7 @@ static apr_status_t msre_action_ctl_execute(modsec_rec *msr, apr_pool_t *mptmp,
             msr_log(msr, 1, "ModSecurity: Missing target for tag \"%s\"", p1);
             return -1;
         }
+        if (ctl_target_removal_exists(msr->removed_targets, RULE_EXCEPTION_REMOVE_TAG, p1, p2)) return 1;
 
         re = apr_pcalloc(msr->mp, sizeof(rule_exception));
         re->type = RULE_EXCEPTION_REMOVE_TAG;
@@ -1374,6 +1489,7 @@ static apr_status_t msre_action_ctl_execute(modsec_rec *msr, apr_pool_t *mptmp,
             msr_log(msr, 1, "ModSecurity: Missing target for msg \"%s\"", p1);
             return -1;
         }
+        if (ctl_target_removal_exists(msr->removed_targets, RULE_EXCEPTION_REMOVE_MSG, p1, p2)) return 1;
 
         re = apr_pcalloc(msr->mp, sizeof(rule_exception));
         re->type = RULE_EXCEPTION_REMOVE_MSG;
@@ -1588,6 +1704,25 @@ static apr_status_t msre_action_setenv_execute(modsec_rec *msr, apr_pool_t *mptm
     char *env_name = NULL, *env_value = NULL;
     char *s = NULL;
     msc_string *env = NULL;
+    request_rec *served = NULL;
+
+    /* After an internal redirect, msr->r is the request the client sent in
+     * phases 1 to 4, and the request being served is a later one: in phases
+     * 1 and 2 of a request httpd failed before ModSecurity saw it, its
+     * internal redirect (hook_request_late()); in phases 3 and 4, the request
+     * the output filter runs on (msr->r_response, process_response_phase()).
+     * The variable goes to both: rules read ENV from msr->r, the handler,
+     * mod_headers, the access log and phase 5 from the request being served.
+     */
+    assert(msr->r != NULL);
+    served = msr->r;
+    if (msr->r_response != NULL) {
+        served = msr->r_response;
+    } else if (msr->phase <= PHASE_REQUEST_BODY) {
+        while (served->next != NULL) {
+            served = served->next;
+        }
+    }
 
     /* Extract the name and the value. */
     /* IMP1 We have a function for this now, parse_name_eq_value? */
@@ -1620,8 +1755,10 @@ static apr_status_t msre_action_setenv_execute(modsec_rec *msr, apr_pool_t *mptm
     /* Execute the requested action. */
     if (env_name != NULL && env_name[0] == '!') {
         /* Delete */
-        assert(msr->r != NULL);
         apr_table_unset(msr->r->subprocess_env, env_name + 1);
+        if (served != msr->r) {
+            apr_table_unset(served->subprocess_env, env_name + 1);
+        }
 
         if (msr->txcfg->debuglog_level >= 9) {
             msr_log(msr, 9, "Unset env variable \"%s\".", env_name);
@@ -1645,6 +1782,9 @@ static apr_status_t msre_action_setenv_execute(modsec_rec *msr, apr_pool_t *mptm
         val_value = log_escape_nul(msr->mp, (const unsigned char *)val->value, val->value_len);
 
         apr_table_set(msr->r->subprocess_env, env_name, val_value);
+        if (served != msr->r) {
+            apr_table_set(served->subprocess_env, env_name, val_value);
+        }
 
         if (msr->txcfg->debuglog_level >= 9) {
             msr_log(msr, 9, "Set env variable \"%s\" to: %s",
@@ -2400,7 +2540,7 @@ static apr_status_t msre_action_exec_execute(modsec_rec *msr, apr_pool_t *mptmp,
         msc_script *script = (msc_script *)action->param_data;
         char *my_error_msg = NULL;
 
-        if (lua_execute(script, NULL, msr, rule, &my_error_msg) < 0) {
+        if (lua_execute(script, NULL, 0, msr, rule, &my_error_msg) < 0) {
             msr_log(msr, 1, "%s", my_error_msg);
             return 0;
         }
@@ -2435,8 +2575,8 @@ static apr_status_t msre_action_prepend_execute(modsec_rec *msr, apr_pool_t *mpt
     var->value_len = strlen(var->value);
     expand_macros(msr, var, rule, mptmp);
 
-    /* ENH: Verify we really have to dup the data here. */
-    msr->content_prepend = apr_pstrndup(msr->mp, var->value, var->value_len);
+    /* Copy with the full length: the expanded value can contain NUL bytes. */
+    msr->content_prepend = apr_pstrmemdup(msr->mp, var->value, var->value_len);
     msr->content_prepend_len = var->value_len;
 
     return 1;
@@ -2458,8 +2598,8 @@ static apr_status_t msre_action_append_execute(modsec_rec *msr, apr_pool_t *mptm
     var->value_len = strlen(var->value);
     expand_macros(msr, var, rule, mptmp);
 
-    /* ENH: Verify we really have to dup the data here. */
-    msr->content_append = apr_pstrndup(msr->mp, var->value, var->value_len);
+    /* Copy with the full length: the expanded value can contain NUL bytes. */
+    msr->content_append = apr_pstrmemdup(msr->mp, var->value, var->value_len);
     msr->content_append_len = var->value_len;
 
     return 1;

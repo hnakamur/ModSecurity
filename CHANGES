@@ -1,3 +1,418 @@
+21 Dec 2026 - 2.9.17
+--------------------
+
+ * fix: multipart filename* value copied without a NUL terminator; the out-of-bounds read lets a request crash the
+   Apache child or change the inspected file name
+   [PR from private repo - Anthropic's OSS Scanner, @airween, @tomsommer, @fzipi; fixed GHSA-64p4-v677-843q]
+ * fix: a multipart part with filename* but no filename is kept out of FILES, so file-name rules do not see it
+   [PR from private repo - Anthropic's OSS Scanner, @kylekkkk61, @airween, @tomsommer, @fzipi; fixed
+    GHSA-6vc5-6jv2-23c5]
+     Behaviour change: a part with filename* and no filename or an empty one (also with an empty filename*) sets
+       MULTIPART_INVALID_PART and MULTIPART_STRICT_ERROR (400 from rule 200003); the part keeps its type: without
+       filename it stays a form field (ARGS, ARGS_POST), with filename="" it stays a file
+ * fix: when a multipart part has both filename and filename*, only filename* is inspected, hiding the filename the
+   backend uses (e.g. PHP)
+   [PR from private repo - @t3lesph0re, @firmansyahgavine, @fzipi, @airween, @tomsommer; fixed
+    GHSA-2c7f-4p3h-5444, GHSA-qgrh-jpmm-4gjv]
+     Behaviour change: both values are added to FILES and MULTIPART_FILENAME; when they differ,
+       TX:MSC_MULTIPART_FILENAME_MISMATCH is set and rule 200005 of modsecurity.conf-recommended denies the request.
+       .NET uploads (HttpClient) with a non-ASCII file name send an RFC 2047 encoded filename next to filename* and
+       need the line SecRuleUpdateTargetById 200005 "!TX:MSC_MULTIPART_FILENAME_MISMATCH" after the Include of
+       modsecurity.conf-recommended (see the comment there)
+ * fix: the multipart filename* charset is ignored, so file-name rules and the field/file decision disagree with the
+   backend
+   [PR from private repo - Anthropic's OSS Scanner, @airween, @tomsommer, @fzipi; fixed GHSA-3f8r-632r-7f7r]
+     Behaviour change: a filename* charset other than utf-8, iso-8859-1 or us-ascii, and bytes 0x80-0x9F under
+       iso-8859-1 or 0x80 and above under us-ascii, set MULTIPART_STRICT_ERROR (400 from rule 200003)
+ * fix: a multipart part with a nested multipart body hides its files from FILES inspection
+   [PR from private repo - @Moritz-cmd, @airween, @tomsommer, @fzipi; fixed GHSA-f2wv-xwh6-49f2]
+     Behaviour change: every part, file or field, whose Content-Type declares a multipart media type sets
+       MULTIPART_STRICT_ERROR (400 from rule 200003); this includes a saved web page (.mht, multipart/related)
+ * fix: an unquoted multipart boundary with tspecials or apostrophes is read differently by backends, hiding form
+   fields from rules
+   [PR from private repo - Anthropic's OSS Scanner, @airween, @tomsommer, @fzipi; fixed GHSA-28fm-c3cp-5cjf]
+     Behaviour change: an unquoted boundary with a character that needs quoting sets MULTIPART_INVALID_QUOTING
+       (400 from rule 200003); generators that put '=', ':' or '/' in an unquoted boundary (e.g. JavaMail-style
+       ----=_Part_...) get 400 too
+ * fix: the multipart boundary test skips lines of 3 bytes or less, so a short delimiter line hides later parts from
+   rules
+   [PR from private repo - Anthropic's OSS Scanner, @airween, @tomsommer, @fzipi; fixed GHSA-7q3j-r64m-8gqp]
+     Behaviour change: a line of 3 bytes or less that starts with "--" in a part (e.g. a bare "--" line) sets
+       MULTIPART_UNMATCHED_BOUNDARY (rule 200004), as longer "--" lines already did; "--a" followed by a NUL byte
+       after a one-character boundary gets 400 from rule 200002
+ * fix: a multipart Content-Disposition filename written with a space after = or with {, } or * unquoted turns a form
+   field into an upload
+   [PR from private repo - Anthropic's OSS Scanner, @airween, @tomsommer, @fzipi; fixed GHSA-mm72-hhwm-8428]
+     Behaviour change: whitespace around the "=" of name / filename / filename* is a Content-Disposition error;
+       unquoted values with {, } or *, a trailing ';' or whitespace after name / filename, whitespace after an
+       unquoted name before the next ';', and anything but "; " between the filename value and the next parameter
+       set MULTIPART_INVALID_QUOTING; new rule 200016 in modsecurity.conf-recommended rejects filename= / filename*=
+       inside a quoted part name; rule 200016 runs with the compiled-in PCRE match limit (1500), so without JIT a
+       quoted part name over about 725 bytes (PCRE2) or about 290 bytes (legacy PCRE) hits the limit (rule 200005);
+       for .NET uploads see the filename / filename* entry above
+ * fix: multipart field and file names written as RFC 2047 encoded-words are inspected encoded and raise no error
+   flag
+   [PR from private repo - Anthropic's OSS Scanner, @airween, @tomsommer, @fzipi; fixed GHSA-m5gx-rm2g-vhx4]
+     Behaviour change: a quoted part name with an encoded-word sets MULTIPART_INVALID_QUOTING (400 from rule 200003);
+       a site that excludes MULTIPART_INVALID_QUOTING also loses this check
+ * fix: a second multipart filename after an empty first one is not rejected as a duplicate, so a form field is filed
+   as an upload
+   [PR from private repo - Anthropic's OSS Scanner, @airween, @tomsommer, @fzipi; fixed GHSA-5xf6-vj93-f8mr]
+     Behaviour change: a Content-Disposition that repeats filename or filename* after an empty first value is a
+       duplicate (REQBODY_ERROR, MULTIPART_STRICT_ERROR), as a repeated non-empty value already was
+ * fix: backslash escapes in a quoted multipart part name rename the field or turn it into a file, with no strict
+   error
+   [PR from private repo - Anthropic's OSS Scanner, @airween, @tomsommer, @fzipi; fixed GHSA-qgf7-g997-9888]
+     Behaviour change: a part name with a backslash sets MULTIPART_INVALID_QUOTING (400 from rule 200003)
+ * fix: t:removeComments drops the rest of the value at the first -- or # instead of at the end of that line
+   [PR from private repo - Anthropic's OSS Scanner, @airween, @tomsommer, @fzipi; fixed GHSA-v36c-6mp3-f3p9]
+     Behaviour change: the text after the line feed is kept ("a -- x\nb" gives "a \nb", was "a ")
+ * fix: entities declared in the DTD internal subset of an XML request body hide their content from XML rules
+   [PR from private repo - Anthropic's OSS Scanner, @airween, @tomsommer, @fzipi; fixed GHSA-4mh4-w2xj-wwww,
+    GHSA-g946-5f24-9jg5, GHSA-2x73-pmqm-jpgv, GHSA-c443-868w-r7xf]
+     Behaviour change: a body whose DOCTYPE has an internal subset (also an empty one) gets REQBODY_ERROR
+       ("XML: DTD internal subset is not allowed."), denied with 400 by rule 200002; @validateDTD and
+       @validateSchema on XML now match an XML body with a request body error
+ * fix: the XML body processor treats a body libxml2 cannot decode as well-formed and empty, allowing rule bypass
+   [PR from private repo - Anthropic's OSS Scanner, @airween, @tomsommer, @fzipi; fixed GHSA-9rc3-6x6f-c8qw]
+     Behaviour change: such a body is a parse failure: REQBODY_ERROR (400 from rule 200002) when the error is found
+       in an earlier input chunk, the existing 500 when it is found in the final parse
+ * fix: XML request bodies declared as version 1.1 are parsed as XML 1.0, so U+0085 / U+2028 line ends hide white
+   space from rules
+   [PR from private repo - Anthropic's OSS Scanner, @airween, @tomsommer, @fzipi; fixed GHSA-x7fw-2fmw-2rgh]
+     Behaviour change: an XML body declared with a version other than 1.0 gets REQBODY_ERROR
+ * fix: XML bodies in ASCII-incompatible encodings (KOI-7, ISO 646, EBCDIC) hide payloads from rules
+   [PR from private repo - Anthropic's OSS Scanner, @airween, @tomsommer, @fzipi; fixed GHSA-82g5-vc3j-xfr5]
+     Behaviour change: an XML body in an ASCII-incompatible encoding (also Shift_JIS, Big5, GBK, GB18030, ISO-2022,
+       UTF-7), or UTF-16 / UCS-4 without the matching byte order mark, gets REQBODY_ERROR ("XML: Unsupported
+       character encoding."), denied with 400 by rule 200002
+ * fix: with SecParseXmlIntoArgs, entity text is dropped from ARGS when the DOCTYPE has an external id, so OnlyArgs
+   hides the payload
+   [PR from private repo - Anthropic's OSS Scanner, @airween, @tomsommer, @fzipi; fixed GHSA-hjm5-7qww-m57w]
+     Behaviour change: with SecParseXmlIntoArgs On|OnlyArgs, a body that uses a named entity from an external DTD
+       (e.g. XHTML with &nbsp;) gets REQBODY_ERROR (400 from rule 200002)
+ * fix: SecParseXmlIntoArgs copies element text and path quadratically, up to 1.8 GB per 130 KB request
+   [PR from private repo - Anthropic's OSS Scanner, @airween, @tomsommer, @fzipi; fixed GHSA-q9c9-2475-2qhx]
+ * fix: with SecParseXmlIntoArgs, XML attribute values and mixed-content text never reach ARGS, so with OnlyArgs
+   they bypass every rule
+   [PR from private repo - Anthropic's OSS Scanner, @airween, @tomsommer, @fzipi; fixed GHSA-4678-fgqf-c58f]
+     Behaviour change: attributes and namespace declarations become arguments (<path>.@name, .@xmlns,
+       .@xmlns:<prefix>) and text next to child elements is added too, so such bodies produce more arguments, which
+       count against SecArgumentsLimit; over the limit the request ends with 500, as for too many leaf elements
+ * fix: t:base64DecodeExt: incomplete fix for GHSA-4j47-8qcr-jf59, a stray '=' still empties the decoded value, and
+   the transformation reads and writes past its buffer
+   [PR from private repo - Anthropic's OSS Scanner, @Rieee-delrey, @andypitcher, @superbot-helper, @airween,
+    @tomsommer, @fzipi; fixed GHSA-wwwj-74pc-mqg6, GHSA-q89h-47fr-hq24]
+     Behaviour change: for malformed input only, t:base64DecodeExt returns the decoded payload where it returned an
+       empty or truncated value (stray '=', NUL byte); '-' and '_' keep their URL-safe meaning
+ * fix: t:base64Decode truncates or skips Base64 with a stray byte, missing padding or a NUL, allowing rule bypass
+   [PR from private repo - Anthropic's OSS Scanner, @Easton97-Jens, @airween, @tomsommer, @fzipi; fixed
+    GHSA-6g2j-2436-v8x8]
+     Behaviour change: t:base64Decode decodes the whole value and skips bytes outside the standard alphabet
+       (including NUL, '-' and '_'); values that are not Base64 reach the operator decoded, use multiMatch to inspect
+       both; t:base64DecodeExt is the URL-safe reading
+ * fix: the multipart unmatched-boundary search looks only at the first 4 KB of a line, hiding a mid-line boundary
+   [PR from private repo - Anthropic's OSS Scanner, @airween, @tomsommer, @fzipi; fixed GHSA-2292-qq94-gv8r]
+     Behaviour change: "--" + boundary inside a line (e.g. in an uploaded file) sets MULTIPART_INVALID_PART and
+       MULTIPART_STRICT_ERROR; with a boundary of one or two characters this is more likely in ordinary text
+ * fix: a bare CR in a multipart part header line is accepted, so a form field can be hidden from ARGS
+   [PR from private repo - Anthropic's OSS Scanner, @airween, @tomsommer, @fzipi; fixed GHSA-fh6q-524m-g494]
+     Behaviour change: a bare CR in a part header line (also a line ending in CR CR LF) sets MULTIPART_INVALID_PART
+       and MULTIPART_STRICT_ERROR (400 from rule 200003)
+ * fix: the JSON body processor accepts an unterminated string after the top-level value without REQBODY_ERROR
+   [PR from private repo - Anthropic's OSS Scanner, @airween, @tomsommer, @fzipi; fixed GHSA-9cv2-877h-9hmm]
+     Behaviour change: such a body is refused with 500 before phase 2, as a JSON body that ends early (#2807), also
+       with SecRuleEngine DetectionOnly
+ * fix: FULL_REQUEST_LENGTH leaves out the request line, so a size limit written on it can be exceeded by the URI
+   [PR from private repo - Anthropic's OSS Scanner, @airween, @tomsommer, @fzipi; fixed GHSA-7fm7-grqq-f9x2]
+     Behaviour change: FULL_REQUEST_LENGTH grows by the request line + 2 and loses 1 for every request;
+       FULL_REQUEST no longer ends in a NUL byte (t:length, $ anchors); rules that compare them with fixed numbers
+       need review
+ * fix: REQUEST_BODY_LENGTH and FULL_REQUEST_LENGTH stop at SecRequestBodyInMemoryLimit
+   [PR from private repo - Anthropic's OSS Scanner, @airween, @tomsommer, @fzipi; fixed GHSA-xwvh-5rj8-3772]
+     Behaviour change: for request bodies stored on disk both report the full stored body, so size rules on them
+       start to match such bodies; a JSON body stored on disk that is malformed at its end gets the same JSON parser
+       error as the same body in memory
+ * fix: FULL_REQUEST holds uninitialised heap in place of multipart, JSON, XML and unprocessed request bodies
+   [PR from private repo - Anthropic's OSS Scanner, @airween, @tomsommer, @fzipi; fixed GHSA-6wxm-vhjj-458r]
+     Behaviour change: rules on FULL_REQUEST see these bodies (up to the stored body size, bodies stored on disk
+       included); a body stored on disk is then kept in memory until the end of the transaction, as URLENCODED
+       bodies already are; FULL_REQUEST is no longer cached by SecCacheTransformations
+ * fix: cookie parsers drop a cookie with an empty name together with its value, so REQUEST_COOKIES rules never see
+   it
+   [PR from private repo - Anthropic's OSS Scanner, @airween, @tomsommer, @fzipi; fixed GHSA-g6w5-g5v7-94m5]
+     Behaviour change: REQUEST_COOKIES and REQUEST_COOKIES_NAMES can hold an entry with an empty name
+ * fix: t:compressWhitespace reports a value with one rewritten whitespace byte as unchanged, so multiMatch skips it
+   [PR from private repo - Anthropic's OSS Scanner, @airween, @tomsommer, @fzipi; fixed GHSA-rgrg-m6jp-jjcg]
+     Behaviour change: a multiMatch rule with t:compressWhitespace also tests the value after a single TAB, LF, CR,
+       VT, FF or NBSP was rewritten, so it can match (and add its score) once more
+ * fix: t:utf8toUnicode truncates the inspected value at a NUL byte (rule evasion), 2.9.9 to 2.9.15
+   [PR from private repo - Anthropic's OSS Scanner, @airween, @tomsommer, @fzipi; fixed GHSA-h65g-m8gh-93gx]
+     Behaviour change: a NUL byte becomes %u0000 and the rest of the value is inspected; on 32-bit builds a value
+       above about 682 MiB makes t:utf8toUnicode fail (Rule processing failed) instead of overflowing the heap
+ * fix: t:htmlEntityDecode does not decode semicolon-less &lt, &gt, &quot, &amp before a letter or digit, allowing
+   XSS rule bypass
+   [PR from private repo - Anthropic's OSS Scanner, @airween, @tomsommer, @fzipi; fixed GHSA-xxww-r6jm-qh9p]
+     Behaviour change: &amp, &gt, &lt, &nbsp, &quot and &shy are decoded by longest prefix (&ltimg gives <img,
+       &lte=1 gives <e=1)
+ * fix: t:cssDecode treats only LF as a CSS newline; CR, CRLF and FF split keywords such as url( and @import
+   [PR from private repo - Anthropic's OSS Scanner, @nexrin, @airween, @tomsommer, @fzipi; fixed GHSA-r2fc-q8vq-3p5r]
+ * fix: the multipart filename* language is not checked, so quotes or parameters in it split the header differently
+   [PR from private repo - Anthropic's OSS Scanner, @airween, @tomsommer, @fzipi; fixed GHSA-9mcv-6mfg-5rh7]
+     Behaviour change: a filename* language with any byte other than an ASCII letter, digit or '-' is a
+       Content-Disposition error (-17) and sets MULTIPART_INVALID_QUOTING
+ * fix: the response body is not inspected when the response Content-Type has whitespace before the ';'
+   [PR from private repo - Anthropic's OSS Scanner, @airween, @tomsommer, @fzipi; fixed GHSA-44j9-r678-m47c]
+     Behaviour change: a response whose media type has whitespace around it is inspected when its type is listed in
+       SecResponseBodyMimeType
+ * fix: JSON keys containing a dot grow the argument prefix quadratically, exhausting memory and CPU
+   [PR from private repo - Anthropic's OSS Scanner, @airween, @tomsommer, @fzipi; fixed GHSA-5cpf-29xh-23wq]
+     Behaviour change: members after a JSON object or array whose key contains a dot get the name that follows
+       the structure ({"x.y":{},"id":1} gives ARGS:id, was ARGS:x.id); names for keys without a dot are unchanged
+ * fix: JSON and XML ancestor-key amplification: a small request allocates hundreds of MiB in ARGS before phase 2
+   [PR from private repo - @Moritz-cmd, @airween, @tomsommer, @fzipi; fixed GHSA-96jg-6hw7-88gr]
+     Behaviour change: a JSON or XML (SecParseXmlIntoArgs On|OnlyArgs) body whose argument names and values take
+       more than 64 KiB and more than 8 times the body size sets REQBODY_ERROR
+ * fix: Lua m.setvar() does not store its value as given: it cuts it at a NUL byte and reads +/- and macros
+   [PR from private repo - Anthropic's OSS Scanner, @airween, @tomsommer, @fzipi; fixed GHSA-6xv7-6fhc-jqxq]
+     Behaviour change: m.setvar() stores name and value literally, NUL bytes included; "+N" / "-N" relative
+       changes, %{...} macros and "!" unset no longer apply; keep counters of persistent collections in a
+       setvar:ip.x=+N action, a Lua read-modify-write there is not merged with concurrent requests
+ * fix: phases 3 and 4 never run for responses produced through an internal redirect (RewriteRule, ErrorDocument)
+   [PR from private repo - Anthropic's OSS Scanner, @airween, @tomsommer, @fzipi; fixed GHSA-7r28-pqff-qxvx]
+     Behaviour change: responses of internal redirects (per-directory RewriteRule, local ErrorDocument, Action,
+       CGI local redirect) are inspected in phases 3 and 4; when a phase 3 or 4 rule denies while httpd serves an
+       ErrorDocument, httpd answers with the original status and its own error page
+ * fix: audit log part H takes quadratic time and GBs of memory for many alerts with a long Host or path
+   [PR from private repo - Anthropic's OSS Scanner, @airween, @tomsommer, @fzipi; fixed GHSA-7wg3-v37m-47p2]
+ * fix: folded multipart part headers use memory quadratic in continuation lines, ~460 MB for a 131 KB request
+   [PR from private repo - Anthropic's OSS Scanner, @airween, @tomsommer, @fzipi; fixed GHSA-872r-g866-gv4x]
+ * fix: SecRuleEngine DetectionOnly rewrites body limit Reject into ProcessPartial, kept after SecRuleEngine On
+   [PR from private repo - Anthropic's OSS Scanner, @tomsommer, @airween, @fzipi; fixed GHSA-8rq3-g9vg-2xpf]
+     Behaviour change: a configured Reject holds after SecRuleEngine On or ctl:ruleEngine=On; a configuration that
+       includes modsecurity.conf-recommended and then sets SecRuleEngine On now answers 413 to request bodies over
+       SecRequestBodyLimit (13107200) instead of inspecting them partially; DetectionOnly alone behaves as before
+ * fix: Lua m.getvar() returns no value instead of nil for an absent variable, so Lua rules can fail open
+   [PR from private repo - Anthropic's OSS Scanner, @airween, @tomsommer, @fzipi; fixed GHSA-8xhq-p394-q6fp]
+ * fix: @inspectFile lets a request through when the approver times out, exits non-zero or cannot be waited for
+   [PR from private repo - Anthropic's OSS Scanner, @airween, @tomsommer, @fzipi; fixed GHSA-925v-h679-9fj7]
+     Behaviour change: an approver that gives no verdict (start failure, timeout, no output, Lua error) makes the
+       rule match, so an approver outage blocks uploads under a deny rule; a negated !@inspectFile rule no longer
+       fires in that case
+ * fix: @verifyCC, @verifyCPF and @verifySSN abandon the rule on a PCRE limit, never verify a match of a pattern
+   with many capture groups, and can search backwards for ever
+   [PR from private repo - Anthropic's OSS Scanner, @airween, @tomsommer, @fzipi; fixed GHSA-g2cc-j69w-g935]
+     Behaviour change: a PCRE limit hit sets TX:MSC_PCRE_LIMITS_EXCEEDED / TX:MSC_PCRE_ERROR and is neither a match
+       nor a mismatch, as in @rx, and the rule goes on with its next variable; with SecInterceptOnError On it no
+       longer ends the phase; rules whose pattern has many capture groups can now match
+ * fix: t:sqlHexDecode truncates the value at a decoded 0x00, reads and writes past a trailing hex literal, and pairs
+   the digits of an odd-length 0x literal from the left
+   [PR from private repo - Anthropic's OSS Scanner, @airween, @tomsommer, @fzipi; fixed GHSA-gcgf-7qg8-hwjx,
+    GHSA-rc8j-45h6-f49q]
+     Behaviour change: an odd-length 0x literal is read with an implied leading 0 and 0x9 decodes to a tab; a NUL
+       byte no longer ends the value
+ * fix: alert metadata is expanded and escaped in full before it is cut to 512 bytes (memory DoS)
+   [PR from private repo - Anthropic's OSS Scanner, @airween, @tomsommer, @fzipi; fixed GHSA-m9rq-hfm2-6m49]
+ * fix: ctl:ruleRemoveTarget*/ruleRemoveBy* add a duplicate exclusion per matching variable (quadratic DoS)
+   [PR from private repo - Anthropic's OSS Scanner, @airween, @tomsommer, @fzipi; fixed GHSA-p5fg-5854-5gfr]
+ * fix: REQUEST_URI is empty and REQUEST_FILENAME and REQUEST_BASENAME are not set for request targets without a
+   path
+   [PR from private repo - Anthropic's OSS Scanner, @airween, @tomsommer, @fzipi]
+     Behaviour change: REQUEST_URI, REQUEST_FILENAME and REQUEST_BASENAME are set for request targets without a
+       path: an absolute-form target (http://host?a=b) gets "/" ("*" for OPTIONS), CONNECT keeps its target
+       (host:443), a query-only target (?a=b) is kept as sent with an empty REQUEST_FILENAME and REQUEST_BASENAME;
+       requests with a path are unchanged; new rule 200017 in modsecurity.conf-recommended rejects request targets
+       without a path
+ * fix: JSON audit log part K takes quadratic time in the number of matches while holding the audit log lock
+   [PR from private repo - Anthropic's OSS Scanner, @airween, @tomsommer, @fzipi; fixed GHSA-vf79-45vc-rm83]
+ * fix: the @inspectFile approver judges only part of a value with a NUL byte
+   [PR from private repo - Anthropic's OSS Scanner, @Easton97-Jens, @airween, @tomsommer, @fzipi; fixed
+    GHSA-vfrh-2w66-6rp2]
+     Behaviour change: a Lua approver gets the whole value; with an external approver, a value with a NUL byte
+       matches without running the approver; @inspectFile on FILES_TMPNAMES is not affected
+ * fix: MULTIPART_PART_HEADERS copies a long part name per part header line, so small multipart requests cost
+   hundreds of MB
+   [PR from private repo - Anthropic's OSS Scanner, @airween, @tomsommer, @fzipi; fixed GHSA-rhcj-369w-cjx7]
+     Behaviour change: the part name copies of MULTIPART_PART_HEADERS count against SecRequestBodyNoFilesLimit (a
+       form field now counts its name twice); a request over the limit is rejected with 413, also under
+       SecRuleEngine DetectionOnly; forms with long field names close to the limit may need a higher limit
+ * fix: a rule logs one message per match without a limit (memory and log amplification)
+   [PR from private repo - Anthropic's OSS Scanner, @tomsommer, @airween, @fzipi; fixed GHSA-wmv5-gp2j-p998]
+     Behaviour change: a rule that matches more than 100 times in one transaction logs 100 messages and a summary,
+       also without multiMatch; anomaly scores and other actions are unchanged; audit log part K lists each matched
+       rule once
+ * fix: MULTIPART_UNMATCHED_BOUNDARY false positives on part data with lines starting with "--"; temporary file of
+   an unfinished multipart file part not deleted
+   [PR #3658 - @airween, @fzipi, @tomsommer, @hnakamur]
+     Behaviour change: an incomplete multipart body no longer gets 500; REQBODY_ERROR is set and the phase 2 rules
+       decide (keep rule 200002 of modsecurity.conf-recommended); MULTIPART_UNMATCHED_BOUNDARY can be 2
+
+14 Dec 2026 - 2.9.16
+--------------------
+
+ * fix: redirect target macro-expanded twice lets clients read variables and environment, or crash the child
+   [PR from private repo - Anthropic's OSS Scanner, @airween, @fzipi, @tomsommer; fixed GHSA-9qx2-v93v-6hh8]
+     Behaviour change: %{...} text that comes from request data into a redirect target stays literal in Location
+ * fix: @rsub ignores SecPcreMatchLimit, allowing ReDoS on stream bodies; @rsub loops forever on an empty match
+   and ignores the i flag when the pattern contains a macro
+   [PR from private repo - Anthropic's OSS Scanner, @airween, @fzipi; fixed GHSA-hp3h-r9fj-3r97]
+     Behaviour change: a PCRE limit hit leaves the rest of the data unrewritten and sets TX:MSC_PCRE_LIMITS_EXCEEDED
+       (add a deny rule on it after the @rsub rules, in the same phase); set SecPcreMatchLimit once, before any rule;
+       an @rsub pattern without macros that does not compile stops the configuration from loading; bodies with NUL
+       bytes are rewritten in full; RegexDefaultOptions no longer applies to @rsub
+ * fix: NUL byte in request data causes out-of-bounds read and write on MATCHED_VARS and Lua
+   [PR from private repo - Anthropic's OSS Scanner, @airween, @fzipi; fixed GHSA-q8jp-jrgg-wq7w]
+ * fix: out-of-bounds NUL write in FILES_TMP_CONTENT at twice the file length
+   [PR from private repo - Anthropic's OSS Scanner, @welenofsky, @airween, @fzipi; fixed GHSA-4hvv-h853-6gpm]
+ * fix: XML request bodies with entity declarations leak memory when SecParseXmlIntoArgs is enabled
+   [PR from private repo - Anthropic's OSS Scanner, @airween, @fzipi; fixed GHSA-686g-x7hq-qvqf]
+ * fix: NULL pointer dereference expanding %{RULE.*} or %{XML.*} macros in msg, logdata, tag or pause
+   [PR from private repo - Anthropic's OSS Scanner, @airween, @fzipi; fixed GHSA-6x99-5c86-65vm]
+     Behaviour change: %{RULE.*} expands to the rule's own value; ctl:ruleRemoveByTag matches the expanded tag
+       (anchor the pattern, e.g. ^local/1$, to remove one rule only); %{XML...} with a namespace prefix uses the
+       xmlns actions of the chain starter; tags are logged by their length, a NUL byte in a tag is shown as \x00
+ * fix: NULL pointer dereference in the %{...}M log format item when no rule has run
+   [PR from private repo - Anthropic's OSS Scanner, @airween, @fzipi; fixed GHSA-gxgv-4gmx-22mh]
+ * fix: heap buffer overflow in stream input buffer on --enable-large-stream-input builds
+   [PR from private repo - Anthropic's OSS Scanner, @airween, @fzipi, @tomsommer; fixed GHSA-7vh9-8384-6jwq]
+ * fix: NULL pointer dereference on MATCHED_VARS with SecCacheTransformations On
+   [PR from private repo - Anthropic's OSS Scanner, @airween, @fzipi; fixed GHSA-cp56-gqwv-m4vq]
+ * fix: use-after-free in hook_error_log() when a module logs during request pool cleanup
+   [PR from private repo - Anthropic's OSS Scanner, @airween, @fzipi; fixed GHSA-jwhj-jp4f-rq9j]
+ * fix: @validateHash accepts tampered signed links and crashes on crafted request values
+   [PR from private repo - Anthropic's OSS Scanner, @airween, @fzipi; fixed GHSA-m2x3-5856-wpc4]
+     Behaviour change: the alert text changed ("Hash parameter hash value = [...] is not valid", "No Hash parameter")
+ * fix(iis): IIS module buffers the whole response body without a limit
+   [PR from private repo - @airween, @A13501350, @tomsommer, @fzipi; fixed GHSA-mc8m-ppq4-vwm8]
+     Behaviour change: the IIS module runs phase 3 before it buffers the response body and buffers at most
+       SecResponseBodyLimit + 1 bytes; with Reject, a response with a known length over the limit is rejected
+       without being read. On 32-bit application pools keep SecResponseBodyLimit at about 256 MB or below.
+ * fix: quadratic CPU in SecStreamInBodyInspection via one-byte HTTP chunks
+   [PR from private repo - Anthropic's OSS Scanner, @airween, @fzipi, @tomsommer; fixed GHSA-pcw6-96vh-8cj4]
+     Behaviour change: a failed allocation of the stream buffer ends the request with 500, also in DetectionOnly
+ * fix: @rx with a macro pattern and capture crashes the Apache child on a match that ends before it starts
+   [PR from private repo - Anthropic's OSS Scanner, @airween, @fzipi; fixed GHSA-q75x-f9fj-wfrh]
+ * fix: SecHashEngine double free on over-limit response denied in phase 4 or proxied
+   [PR from private repo - Anthropic's OSS Scanner, @airween, @fzipi; fixed GHSA-vcj8-7765-996h]
+ * fix: quadratic CPU and memory in SecCookieFormat 1 parser via repeated $ cookie keywords
+   [PR from private repo - Anthropic's OSS Scanner, @airween, @fzipi; fixed GHSA-w2c5-99hf-xvc4]
+     Behaviour change: only the first $Path, $Domain and $Port after a cookie are named $<cookie>_<keyword>
+ * fix: use-after-free of msr->r in apache2_exec() via PATH_INFO sub-request (remote worker crash)
+   [PR from private repo - Anthropic's OSS Scanner, @fajxo, @airween, @fzipi; fixed GHSA-w3r8-946w-f7c2]
+ * fix: use-after-free in @rsub with a macro pattern across concurrent requests
+   [PR from private repo - Anthropic's OSS Scanner, @airween, @fzipi; fixed GHSA-269h-m99f-jggq]
+ * fix: use-after-free and mix-up of redirect/proxy targets across threads (Apache worker/event, IIS)
+   [PR from private repo - Anthropic's OSS Scanner, @airween, @fzipi, @tomsommer; fixed GHSA-p2ph-88xv-4v43]
+ * fix: use-after-free in gsb_db_create() makes @gsbLookup miss listed URLs or crash
+   [PR from private repo - Anthropic's OSS Scanner, @airween, @fzipi; fixed GHSA-3pxc-86jm-rhmj]
+     Behaviour change: a SecGsbLookupDB file that cannot be read in full fails the configuration load; entries
+       that are not '+' or '-' followed by 32 lower-case hex characters, separated by TAB, are ignored with a
+       startup warning (upper-case entries used to be loaded but could never match)
+ * fix: the hash engine leaks the HTML tree of every response when no link-hashing method applies
+   [PR from private repo - Anthropic's OSS Scanner, @airween, @fzipi; fixed GHSA-3p8c-f4gh-qmr2]
+ * fix: t:cmdLine stops at the first NUL byte, hiding the rest of the value from rules
+   [PR from private repo - Anthropic's OSS Scanner, @airween, @fzipi; fixed GHSA-fh6q-9qf9-qj72]
+ * fix: @ipMatch / @ipMatchFromFile abandon the rule on a value that is not an IP address, so a client can skip
+   an address blocklist or allow-list
+   [PR from private repo - Anthropic's OSS Scanner, @airween, @fzipi; fixed GHSA-2wgm-6fw5-w2jj]
+     Behaviour change: a value that is not an address is a non-match and no longer stops the rule; a value with a
+       NUL byte fires a negated !@ipMatch rule
+ * fix: t:normalizePath and t:normalizePathWin drop path segments that only end in "..", allowing rule bypass
+   [PR from private repo - Anthropic's OSS Scanner, @airween, @fzipi; fixed GHSA-367x-ppw2-2mrv]
+     Behaviour change: a root result is "/" instead of ""; in t:normalizePathWin separator runs that contain a
+       backslash become one "/"
+ * fix: requests httpd fails before inspection reach a local ErrorDocument uninspected
+   [PR from private repo - Anthropic's OSS Scanner, @airween, @fzipi; fixed GHSA-c6wv-j462-v962]
+     Behaviour change: these requests are now inspected and logged; with the OWASP CRS in blocking mode a request
+       without Host is denied (920280) and gets httpd's built-in error page instead of the local error document
+ * fix: ProcessPartial buffers the whole response despite SecResponseBodyLimit
+   [PR from private repo - Anthropic's OSS Scanner, @airween, @fzipi; fixed GHSA-577v-7m83-pq35]
+     Behaviour change: under ProcessPartial a response over the limit is no longer run through the hash engine;
+       a partial response keeps its original Content-Length; a response over the limit whose rest has no known
+       length (mod_cgi pipes) is sent chunked, and a Range request on it gets 200
+ * fix: @rsub d flag does not escape * | ^ $ { }, allowing rule bypass
+   [PR from private repo - Anthropic's OSS Scanner, @airween, @fzipi; fixed GHSA-gqr8-pcqh-5qrg]
+ * fix: @ipMatch writes a non-address value unescaped into its log message, so a client can add lines to its
+   audit log record
+   [PR from private repo - Anthropic's OSS Scanner, @airween, @fzipi; fixed GHSA-hhp7-5f32-7h29]
+     Behaviour change: such a value is logged escaped (\n, \", \xNN) and cut at 64 bytes
+ * fix: quadratic CPU in JSON request body processor via one-byte HTTP chunks
+   [PR from private repo - Anthropic's OSS Scanner, @airween, @fzipi; fixed GHSA-jfmr-g9mh-q72j]
+ * fix: MATCHED_VAR not NUL-terminated, @ipMatch over-reads and fails open
+   [PR from private repo - Anthropic's OSS Scanner, @airween, @fzipi; fixed GHSA-qj4c-fqw9-v2fj]
+ * fix: JSON audit log writes a NUL byte past a full request body chunk
+   [PR from private repo - Anthropic's OSS Scanner, @drzobin, @airween, @fzipi; fixed GHSA-vqfv-73j7-qw33]
+     Behaviour change: JSON audit records contain the whole request and response body; a NUL byte is written as
+       \u0000 followed by the rest of the body; records of binary bodies are larger and often not valid UTF-8; an
+       empty body is logged as [] instead of [""]
+ * fix: @pm, @pmFromFile and @pmf miss listed phrases due to wrong Aho-Corasick fail links, allowing rule bypass
+   [PR from private repo - Anthropic's OSS Scanner, @airween, @fzipi; fixed GHSA-j87m-vm3f-93p4]
+     Behaviour change: new matches on requests that always contained a listed phrase; TX:0 and the "Matched
+       phrase" message hold the listed phrase that ends first in the input, written as listed
+ * fix: phase 4 deny under ProcessPartial still sends the denied response body
+   [PR from private repo - Anthropic's OSS Scanner, @airween, @fzipi; fixed GHSA-3968-x6q8-p2hf]
+ * note: extension modules built against earlier 2.9.x headers (for example ext/mod_reqbody_example.c) must be
+   rebuilt: the security fixes change the layout of modsec_rec, msre_actionset and msre_rule
+ * note: several of these fixes are in features that are deprecated and should not be used in new
+   configurations: SecCacheTransformations, SecStreamInBodyInspection / STREAM_INPUT_BODY / STREAM_OUTPUT_BODY
+   and @rsub, @gsbLookup / SecGsbLookupDb, SecHashEngine and the other SecHash* directives, the proxy, append
+   and prepend actions
+ * fix(multipart): set MULTIPART_INVALID_PART and MULTIPART_INVALID_QUOTING on invalid part headers; reject
+   whitespace between filename / filename* and =
+   [PR #3651 - @airween, @fzipi]
+ * IIS: build the MSI installer for v2 releases in GitHub Actions and let it upgrade an installed version
+   (2.9.7 included) in place, keeping the configuration
+   [Issue #3440, #3599, PR #3810 - @tomsommer, @airween]
+ * fix: pair curl_global_init with curl_global_cleanup on reload
+   [Issue #3590, PR #3682 - @fzipi, @airween]
+ * fix: provide ap_map_http_request_error for the standalone build
+   [Issue #3451, PR #3674 - @fzipi, @airween]
+ * fix: register the regex pool cleanup right after a successful compile
+   [Issue #2407, PR #3673 - @fzipi, @airween]
+ * fix(iis): report extension HTTP methods (e.g. PATCH) by name instead of INVALID
+   [Issue #2623, PR #3693 - @A13501350, @airween, @fzipi]
+ * fix(iis): strip the IPv6 zone/scope id from the client IP address
+   [Issue #3630, PR #3631 - @A13501350, @fzipi]
+ * fix(iis): use the HTTP.SYS buffer size for the file read buffer in ReadFileChunk
+   [Issue #3623, PR #3624 - @A13501350, @fzipi]
+ * fix(iis): fall back to the Host header when the cooked URL has no host name
+   [Issue #3621, PR #3622 - @A13501350, @fzipi]
+ * fix(iis): use matching format specifiers for the response Content-Length
+   [Issue #3619, PR #3620 - @A13501350, @fzipi]
+ * chore: update libinjection to v4.0.1, v4.0.2 and v4.0.3
+   [PR #3723, #3768, #3790 - @airween, @fzipi]
+ * fix: Lua m.setvar() returned -1 or a status, handing the script stack values; it now always returns nil
+   [Issue #3731, PR #3736 - @fzipi, @airween]
+ * doc: list MSC_PCRE_ERROR in modsecurity.conf-minimal
+   [PR #3719 - @airween, @fzipi]
+ * fix: handle regex errors of @validateHash like @rx
+   [Issue #3123, PR #3712 - @airween, @fzipi]
+ * fix: negated @rx must not match when the regex fails
+   [Issue #3123, PR #3709 - @airween, @fzipi]
+ * chore: add .oss-scanner directory with necessary contents
+   [PR #3704 - @airween, @fzipi]
+ * fix: t:utf8toUnicode drops the last hex digit of code points above U+FFFF
+   [Issue #3684, PR #3685 - @fzipi, @airween]
+
+29 Sep 2026 - 2.9.15
+--------------------
+
+ * fix: t:htmlEntityDecode does not decode all ASCII named HTML entities
+   [PR from private repo - @marcstern, @fzipi, @airween; fixed GHSA-cxqf-vgrr-xxrv]
+ * fix: use secure value for host verification in case of remote rules download
+   [PR from private repo - @amitu314, @airween; fixed GHSA-2vqc-36qp-ccmw]
+ * fix: add guard to check XML parser context pointer before use
+   [PR from private repo - Tobias Klein (www.trapkit.de), @airween; fixed GHSA-jx3r-phvx-2jmj]
+ * fix: t:removeComments behavior in case of adjacent comments
+   [PR from private repo - @HEXER365, @airween; fixed GHSA-qrch-pjfr-9g47]
+ * fix: t:base64DecodeExt does not handle '-' and '_' characters (URL-safe alphabet)
+   [PR from private repo - @fzipi, @airween; fixed GHSA-4j47-8qcr-jf59]
+ * fix: handle 'filename*' and duplicated 'filename' parameters in multipart Content-Disposition header;
+   add new variables MULTIPART_DUPLICATE_PART_HEADER, MULTIPART_FILENAME_CHARSET, MULTIPART_FILENAME_LANGUAGE
+   [PR from private repo - @hnakamur, @fzipi, @theseion, @airween; fixed GHSA-5pww-8rfg-9crf]
+ * fix(iis): correct InstallModule32/64 CustomAction ID naming swap
+   [Issue #3603 - @fzipi]
+
 02 Jul 2026 - 2.9.14
 --------------------
 

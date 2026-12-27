@@ -1181,7 +1181,6 @@ msre_actionset *msre_actionset_create(msre_engine *engine, apr_pool_t *mp, const
     actionset->intercept_action_rec = NOT_SET_P;
     actionset->parent_intercept_action = NOT_SET;
     actionset->intercept_action = NOT_SET;
-    actionset->intercept_uri = NOT_SET_P;
     actionset->intercept_status = NOT_SET;
     actionset->intercept_pause = NOT_SET_P;
 
@@ -1270,7 +1269,6 @@ msre_actionset *msre_actionset_merge(msre_engine *engine, apr_pool_t *mp, msre_a
     if (child->intercept_action != NOT_SET) {
         merged->intercept_action_rec = child->intercept_action_rec;
         merged->intercept_action = child->intercept_action;
-        merged->intercept_uri = child->intercept_uri;
     }
 
     if (child->intercept_status != NOT_SET) merged->intercept_status = child->intercept_status;
@@ -1335,7 +1333,6 @@ void msre_actionset_set_defaults(msre_actionset *actionset) {
     if (actionset->intercept_action_rec == NOT_SET_P) actionset->intercept_action_rec = NULL;
     if (actionset->parent_intercept_action == NOT_SET) actionset->parent_intercept_action = ACTION_NONE;
     if (actionset->intercept_action == NOT_SET) actionset->intercept_action = ACTION_NONE;
-    if (actionset->intercept_uri == NOT_SET_P) actionset->intercept_uri = NULL;
     if (actionset->intercept_status == NOT_SET) actionset->intercept_status = 403;
     if (actionset->intercept_pause == NOT_SET_P) actionset->intercept_pause = NULL;
 
@@ -1463,7 +1460,6 @@ static apr_status_t msre_ruleset_process_phase_(msre_ruleset *ruleset, modsec_re
         apr_status_t rc;
         const char *skip_after = NULL;
         msre_rule *last_rule = NULL;
-        msre_rule *rule_starter = NULL;
         int i, mode, skip, skipped, saw_starter;
 
         /* First determine which set of rules we need to use. */
@@ -1651,35 +1647,41 @@ static apr_status_t msre_ruleset_process_phase_(msre_ruleset *ruleset, modsec_re
             tag_tarr = apr_table_elts(rule->actionset->actions);
             tag_telts = (const apr_table_entry_t*)tag_tarr->elts;
 
-            for (act = 0; act < tag_tarr->nelts; act++) {
+            /* Stop as soon as the rule is removed (by id, by msg or by an
+             * earlier tag): the remaining tags need not be expanded. */
+            for (act = 0; (do_process != 0) && (act < tag_tarr->nelts); act++) {
                 msre_action *action = (msre_action *)tag_telts[act].val;
 
-                if ((action != NULL) && (action->metadata != NULL ) && strcmp("tag", action->metadata->name) == 0)  {
+                if ((action != NULL) && (action->metadata != NULL ) && strcmp("tag", action->metadata->name) == 0
+                    && (action->param != NULL) && (msr->removed_rules_tag->nelts > 0))
+                {
+                    /* Expand variables in the tag argument, once for all the
+                     * ctl:ruleRemoveByTag exceptions: the result does not
+                     * depend on the exception, and a macro can be costly
+                     * (%{XML./...} runs an XPath query).
+                     */
+                    msc_string *var = (msc_string *)apr_pcalloc(msr->mp, sizeof(msc_string));
+
+                    var->value = (char *)action->param;
+                    var->value_len = strlen(action->param);
+                    expand_macros(msr, var, rule, msr->mp);
 
                     for(j = 0; j < msr->removed_rules_tag->nelts; j++) {
                         re = ((rule_exception **)msr->removed_rules_tag->elts)[j];
 
+                        if (msr->txcfg->debuglog_level >= 9) {
+                            msr_log(msr, 9, "Checking removal of rule tag=\"%s\" against: %s",
+                                log_escape_nq_ex(msr->mp, var->value, var->value_len), re->param);
+                        }
 
-                        if (action->param != NULL)   {
-                            /* Expand variables in the tag argument. */
-                            msc_string *var = (msc_string *)apr_pcalloc(msr->mp, sizeof(msc_string));
-
-                            var->value = (char *)action->param;
-                            var->value_len = strlen(action->param);
-                            expand_macros(msr, var, NULL, msr->mp);
-
-                            if (msr->txcfg->debuglog_level >= 9) {
-                                msr_log(msr, 9, "Checking removal of rule tag=\"%s\" against: %s", var->value, re->param);
-                            }
-
-                            rc = msc_regexec(re->param_data,
-                                    var->value, strlen(var->value),
-                                    &my_error_msg);
-                            if (rc >= 0)    {
-                                do_process = 0;
-                                break;
-                            }
-
+                        /* The expanded tag can contain NUL bytes from the
+                         * request: match its whole length. */
+                        rc = msc_regexec(re->param_data,
+                                var->value, var->value_len,
+                                &my_error_msg);
+                        if (rc >= 0)    {
+                            do_process = 0;
+                            break;
                         }
                     }
                 }
@@ -1784,28 +1786,6 @@ static apr_status_t msre_ruleset_process_phase_(msre_ruleset *ruleset, modsec_re
                  */
                 if (msr->txcfg->debuglog_level >= 9) {
                     msr_log(msr, 9, "Match, intercepted -> returning.");
-                }
-
-                if (i-1 >= 0)
-                    last_rule = rules[i-1];
-                else
-                    last_rule = rules[0];
-
-                if ((last_rule != NULL) && (last_rule->actionset != NULL) && last_rule->actionset->is_chained) {
-
-                    int st = 0;
-
-                    for(st=i;st>=0;st--)  {
-
-                        rule_starter = rules[st];
-
-                        if (rule_starter != NULL && rule_starter->chain_starter != NULL)    {
-                            if ((msr != NULL) && (msr->intercept_actionset != NULL) && (rule_starter->actionset != NULL))
-                                msr->intercept_actionset->intercept_uri = rule_starter->actionset->intercept_uri;
-                            break;
-                        }
-                    }
-
                 }
 
                 apr_table_clear(msr->matched_vars);
@@ -2163,10 +2143,14 @@ static const char *msre_format_severity(int severity) {
 }
 
 /**
- * Creates a string containing the metadata of the supplied rule.
+ * Creates a string containing the metadata of the supplied rule. The
+ * string and the expanded and escaped values are allocated from mp. Macros
+ * can expand to values as large as the request and this runs for every
+ * alert, so mp should be a short-lived pool, not the transaction pool.
  */
-char *msre_format_metadata(modsec_rec *msr, msre_actionset *actionset) {
+char *msre_format_metadata(modsec_rec *msr, msre_actionset *actionset, apr_pool_t *mp) {
     assert(msr != NULL);
+    assert(mp != NULL);
     const apr_array_header_t *tarr;
     const apr_table_entry_t *telts;
     char *id = "";
@@ -2185,38 +2169,45 @@ char *msre_format_metadata(modsec_rec *msr, msre_actionset *actionset) {
 
 #ifndef LOG_NO_FILENAME
     if ((actionset->rule != NULL) && (actionset->rule->filename != NULL)) {
-        fn = apr_psprintf(msr->mp, " [file \"%s\"] [line \"%d\"]",
+        fn = apr_psprintf(mp, " [file \"%s\"] [line \"%d\"]",
                 actionset->rule->filename, actionset->rule->line_num);
     }
 #endif
     if (actionset->id != NULL) {
-        id = apr_psprintf(msr->mp, " [id \"%s\"]",
-                log_escape(msr->mp, actionset->id));
+        id = apr_psprintf(mp, " [id \"%s\"]",
+                log_escape(mp, actionset->id));
     }
     if (actionset->rev != NULL) {
-        rev = apr_psprintf(msr->mp, " [rev \"%s\"]",
-                log_escape(msr->mp, actionset->rev));
+        rev = apr_psprintf(mp, " [rev \"%s\"]",
+                log_escape(mp, actionset->rev));
     }
     if (actionset->msg != NULL) {
         /* Expand variables in the message string. */
-        msc_string *var = (msc_string *)apr_pcalloc(msr->mp, sizeof(msc_string));
+        msc_string *var = (msc_string *)apr_pcalloc(mp, sizeof(msc_string));
         var->value = (char *)actionset->msg;
         var->value_len = strlen(actionset->msg);
-        expand_macros(msr, var, NULL, msr->mp);
+        expand_macros_tmp(msr, var, actionset->rule, mp);
 
-        msg = apr_psprintf(msr->mp, " [msg \"%s\"]",
-                log_escape_ex(msr->mp, var->value, var->value_len));
+        msg = apr_psprintf(mp, " [msg \"%s\"]",
+                log_escape_ex(mp, var->value, var->value_len));
     }
     if (actionset->logdata != NULL) {
         /* Expand variables in the message string. */
-        msc_string *var = (msc_string *)apr_pcalloc(msr->mp, sizeof(msc_string));
+        msc_string *var = (msc_string *)apr_pcalloc(mp, sizeof(msc_string));
         var->value = (char *)actionset->logdata;
         var->value_len = strlen(actionset->logdata);
-        expand_macros(msr, var, NULL, msr->mp);
+        expand_macros_tmp(msr, var, actionset->rule, mp);
 
-        logdata = apr_psprintf(msr->mp, " [data \"%s",
-                log_escape_hex(msr->mp, (unsigned char *)var->value, var->value_len));
-        logdata = apr_pstrcat(msr->mp, logdata, "\"]", NULL);
+        /* The escaped data is logged whole only up to 511 bytes, else
+         * cut to 509 bytes and "..." (see below). Escaping works byte by
+         * byte and never makes data shorter, so the first 512 bytes of
+         * the value give the same logged text.
+         */
+        if (var->value_len > 512) var->value_len = 512;
+
+        logdata = apr_psprintf(mp, " [data \"%s",
+                log_escape_hex(mp, (unsigned char *)var->value, var->value_len));
+        logdata = apr_pstrcat(mp, logdata, "\"]", NULL);
 
         /* If it is > 512 bytes, then truncate at 512 with ellipsis.
          * NOTE: 512 actual data + 9 bytes of label = 521
@@ -2231,19 +2222,19 @@ char *msre_format_metadata(modsec_rec *msr, msre_actionset *actionset) {
         }
     }
     if ((actionset->severity >= 0)&&(actionset->severity <= 7)) {
-        severity = apr_psprintf(msr->mp, " [severity \"%s\"]",
+        severity = apr_psprintf(mp, " [severity \"%s\"]",
                 msre_format_severity(actionset->severity));
     }
     if (actionset->version != NULL) {
-        version = apr_psprintf(msr->mp, " [ver \"%s\"]",
-                log_escape(msr->mp, actionset->version));
+        version = apr_psprintf(mp, " [ver \"%s\"]",
+                log_escape(mp, actionset->version));
     }
     if (actionset->maturity >= 0) {
-        maturity = apr_psprintf(msr->mp, " [maturity \"%d\"]",
+        maturity = apr_psprintf(mp, " [maturity \"%d\"]",
                 actionset->maturity);
     }
     if (actionset->accuracy >= 0) {
-        accuracy = apr_psprintf(msr->mp, " [accuracy \"%d\"]",
+        accuracy = apr_psprintf(mp, " [accuracy \"%d\"]",
                 actionset->accuracy);
     }
 
@@ -2255,18 +2246,18 @@ char *msre_format_metadata(modsec_rec *msr, msre_actionset *actionset) {
         msre_action *action = (msre_action *)telts[k].val;
         if (strcmp(telts[k].key, "tag") == 0) {
             /* Expand variables in the tag argument. */
-            msc_string *var = (msc_string *)apr_pcalloc(msr->mp, sizeof(msc_string));
+            msc_string *var = (msc_string *)apr_pcalloc(mp, sizeof(msc_string));
 
             var->value = (char *)action->param;
             var->value_len = strlen(action->param);
-            expand_macros(msr, var, NULL, msr->mp);
+            expand_macros_tmp(msr, var, actionset->rule, mp);
 
-            tags = apr_psprintf(msr->mp, "%s [tag \"%s\"]", tags,
-               log_escape(msr->mp, var->value));
+            tags = apr_psprintf(mp, "%s [tag \"%s\"]", tags,
+               log_escape_ex(mp, var->value, var->value_len));
         }
     }
 
-    return apr_pstrcat(msr->mp, fn, id, rev, msg, logdata, severity, version, maturity, accuracy, tags, NULL);
+    return apr_pstrcat(mp, fn, id, rev, msg, logdata, severity, version, maturity, accuracy, tags, NULL);
 }
 
 char * msre_rule_generate_unparsed(apr_pool_t *pool,  const msre_rule *rule, const char *targets,
@@ -2503,6 +2494,9 @@ static void msre_perform_disruptive_actions(modsec_rec *msr, msre_rule *rule,
     const apr_table_entry_t *telts;
     int i;
 
+    /* A redirect or proxy action sets the target of this match again. */
+    msr->intercept_uri = NULL;
+
     /* Execute the disruptive actions. Do note that this does
      * not mean the request will be interrupted straight away. All
      * disruptive actions need to do here is update the information
@@ -2539,6 +2533,59 @@ static void msre_perform_disruptive_actions(modsec_rec *msr, msre_rule *rule,
             || (actionset->intercept_action == ACTION_NONE))
     {
         int log_level;
+
+        /* Bound the messages of one rule in this transaction. A chain
+         * logs with its starter's metadata and shares one limit. The
+         * actions above still run for every match. */
+        if (rule != NULL) {
+            const msre_rule *counted = (rule->chain_starter != NULL)
+                ? rule->chain_starter : rule;
+            unsigned int *count = NULL;
+
+            count = apr_hash_get(msr->rule_message_counts, &counted,
+                sizeof(counted));
+            if (count == NULL) {
+                const msre_rule **key = apr_palloc(msr->mp, sizeof(*key));
+                *key = counted;
+                count = apr_pcalloc(msr->mp, sizeof(*count));
+                apr_hash_set(msr->rule_message_counts, key, sizeof(*key),
+                    count);
+            }
+            if (*count > MSC_RULE_MESSAGE_LIMIT) {
+                return;
+            }
+            (*count)++;
+            if (*count > MSC_RULE_MESSAGE_LIMIT) {
+                /* One more message, with the rule's metadata but nothing
+                 * of this match: logdata goes, and msg and tags are kept
+                 * only when they expand no macro. */
+                msre_actionset *summary = apr_pmemdup(mptmp, actionset,
+                    sizeof(*actionset));
+                tarr = apr_table_elts(actionset->actions);
+                telts = (const apr_table_entry_t *)tarr->elts;
+                summary->actions = apr_table_make(mptmp, 4);
+                for (i = 0; i < tarr->nelts; i++) {
+                    const msre_action *action = (const msre_action *)telts[i].val;
+                    if ((strcmp(telts[i].key, "tag") == 0)
+                        && (action->param != NULL)
+                        && (strstr(action->param, "%{") == NULL))
+                    {
+                        apr_table_addn(summary->actions, telts[i].key,
+                            telts[i].val);
+                    }
+                }
+                if ((summary->msg != NULL)
+                    && (strstr(summary->msg, "%{") != NULL))
+                {
+                    summary->msg = NULL;
+                }
+                summary->logdata = NULL;
+                actionset = summary;
+                message = apr_psprintf(mptmp, "Further matches of this rule "
+                    "are not logged (%d messages per rule).",
+                    MSC_RULE_MESSAGE_LIMIT);
+            }
+        }
 
         /* If "nolog" was used log at a higher level to prevent an "alert". */
         if (actionset->log == 0) {
@@ -2729,8 +2776,16 @@ static int execute_operator(msre_var *var, msre_rule *rule, modsec_rec *msr,
                 log_escape(msr->mp, full_varname));
         }
 
-        /* Save the rules that match */
-        *(const msre_rule **)apr_array_push(msr->matched_rules) = rule;
+        /* Save the rules that match, each rule once: a rule can match
+         * many times in a transaction (the client chooses how many
+         * values match), and the audit log's part K writes the rule
+         * text for every entry. */
+        if (apr_hash_get(msr->matched_rules_seen, &rule, sizeof(rule)) == NULL) {
+            const msre_rule **key = apr_palloc(msr->mp, sizeof(*key));
+            *key = rule;
+            apr_hash_set(msr->matched_rules_seen, key, sizeof(*key), key);
+            *(const msre_rule **)apr_array_push(msr->matched_rules) = rule;
+        }
 
         /* Save the last matched var data */
         if (var != NULL && msr != NULL)   {
@@ -2738,13 +2793,13 @@ static int execute_operator(msre_var *var, msre_rule *rule, modsec_rec *msr,
 
             msr->matched_var->name = apr_pstrdup(msr->mp, var->name);
             msr->matched_var->name_len = strlen(msr->matched_var->name);
-            msr->matched_var->value = apr_pmemdup(msr->mp, var->value, var->value_len);
+            msr->matched_var->value = apr_pstrmemdup(msr->mp, var->value, var->value_len);
             msr->matched_var->value_len = var->value_len;
 
             mvar = apr_palloc(msr->mp, sizeof(msc_string));
             mvar->name = apr_pstrdup(msr->mp, var->name);
             mvar->name_len = strlen(mvar->name);
-            mvar->value = apr_pmemdup(msr->mp, var->value, var->value_len);
+            mvar->value = apr_pstrmemdup(msr->mp, var->value, var->value_len);
             mvar->value_len = var->value_len;
 
             apr_table_addn(msr->matched_vars, mvar->name, (void *)mvar);
@@ -2966,7 +3021,13 @@ static apr_status_t msre_rule_process_normal(msre_rule *rule, modsec_rec *msr) {
                     usecache = 0;
 
                     if (msr->txcfg->debuglog_level >= 9) {
-                        msr_log(msr, 9, "CACHE: %s transformations are not cacheable", var->name);
+                        /* MATCHED_VARS and MATCHED_VARS_NAMES entries carry the
+                         * name of the matched variable, so name both. */
+                        if (strncasecmp(var->name, var->metadata->name, strlen(var->metadata->name)) == 0) {
+                            msr_log(msr, 9, "CACHE: %s transformations are not cacheable", var->name);
+                        } else {
+                            msr_log(msr, 9, "CACHE: %s (%s) transformations are not cacheable", var->metadata->name, var->name);
+                        }
                     }
                 }
             }
@@ -3057,7 +3118,7 @@ static apr_status_t msre_rule_process_normal(msre_rule *rule, modsec_rec *msr) {
                 crec->hits++;
 
                 if (crec->changed) {
-                    var->value = apr_pmemdup(mptmp, crec->val, crec->val_len);
+                    var->value = apr_pstrmemdup(mptmp, crec->val, crec->val_len);
                     var->value_len = crec->val_len;
                 }
 
@@ -3339,7 +3400,7 @@ static apr_status_t msre_rule_process_lua(msre_rule *rule, modsec_rec *msr) {
         acting_actionset = rule->chain_starter->actionset;
     }
 
-    rc = lua_execute(rule->script, NULL, msr, rule, &my_error_msg);
+    rc = lua_execute(rule->script, NULL, 0, msr, rule, &my_error_msg);
     if (rc < 0) {
         msr_log(msr, 1, "%s", my_error_msg);
         return -1;

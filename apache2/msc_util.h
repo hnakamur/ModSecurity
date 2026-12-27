@@ -53,7 +53,7 @@ int DSOLOCAL swap_int32(int x);
 #endif
 
 
-char DSOLOCAL *utf8_unicode_inplace_ex(apr_pool_t *mp, unsigned char *input, long int input_len, int *changed);
+char DSOLOCAL *utf8_unicode_inplace_ex(apr_pool_t *mp, unsigned char *input, long int input_len, int *changed, apr_size_t *out_len);
 
 char DSOLOCAL *m_strcasestr(const char *haystack, const char *needle);
 
@@ -101,6 +101,8 @@ char DSOLOCAL *strtolower_inplace(unsigned char *str);
 
 char DSOLOCAL *log_escape_re(apr_pool_t *p, const char *text);
 
+char DSOLOCAL *log_escape_re_literal(apr_pool_t *p, const char *text, unsigned long int text_length);
+
 char DSOLOCAL *log_escape(apr_pool_t *p, const char *text);
 
 char DSOLOCAL *log_escape_nq(apr_pool_t *p, const char *text);
@@ -117,6 +119,8 @@ char DSOLOCAL *log_escape_nul(apr_pool_t *mp, const unsigned char *text, unsigne
 
 int DSOLOCAL decode_base64_ext(char *plain_text, const unsigned char *input, int input_len);
 
+int DSOLOCAL decode_base64_std(char *plain_text, const unsigned char *input, int input_len);
+
 int DSOLOCAL convert_to_int(const char c);
 
 int DSOLOCAL set_match_to_tx(modsec_rec *msr, int capture, const char *match, int tx_n);
@@ -128,6 +132,8 @@ int DSOLOCAL js_decode_nonstrict_inplace(unsigned char *input, long int input_le
 int DSOLOCAL urldecode_uni_nonstrict_inplace_ex(unsigned char *input, long int input_length, int * changed);
 
 int DSOLOCAL urldecode_nonstrict_inplace_ex(unsigned char *input, long int input_length, int *invalid_count, int *changed);
+
+int DSOLOCAL urldecode_nonstrict_inplace_ex_plus(unsigned char *input, long int input_length, int plus_to_space, int *invalid_count, int *changed);
 
 int DSOLOCAL html_entities_decode_inplace(apr_pool_t *mp, unsigned char *input, int len);
 

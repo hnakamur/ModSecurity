@@ -36,7 +36,34 @@ unsigned long int DSOLOCAL unicode_codepage = 0;
 int DSOLOCAL *unicode_map_table = NULL;
 
 /**
- * Format an alert message.
+ * Format an alert message. The message and the rule metadata in it are
+ * built in mp.
+ */
+static const char *format_alert_message(modsec_rec *msr, apr_pool_t *mp, msre_actionset *actionset,
+    const char *action_message, const char *rule_message)
+{
+    assert(msr != NULL);
+    assert(mp != NULL);
+    assert(actionset != NULL);
+    const char *message = NULL;
+
+    if (rule_message == NULL) rule_message = "Unknown error.";
+
+    if (action_message == NULL) {
+        message = apr_psprintf(mp, "%s%s",
+            rule_message, msre_format_metadata(msr, actionset, mp));
+    }
+    else {
+        message = apr_psprintf(mp, "%s %s%s", action_message,
+            rule_message, msre_format_metadata(msr, actionset, mp));
+    }
+
+    return message;
+}
+
+/**
+ * Format an alert message. Only the finished message is allocated from
+ * the transaction pool.
  */
 const char * msc_alert_message(modsec_rec *msr, msre_actionset *actionset, const char *action_message,
     const char *rule_message)
@@ -44,17 +71,21 @@ const char * msc_alert_message(modsec_rec *msr, msre_actionset *actionset, const
     assert(msr != NULL);
     assert(actionset != NULL);
     const char *message = NULL;
+    apr_pool_t *mptmp = NULL;
 
-    if (rule_message == NULL) rule_message = "Unknown error.";
+    /* The metadata is built from macros that can expand to values as
+     * large as the request, once for every alert. Build it in a
+     * temporary pool so that the transaction pool does not grow by
+     * that much with every alert.
+     */
+    if (apr_pool_create(&mptmp, msr->mp) != APR_SUCCESS) {
+        return format_alert_message(msr, msr->mp, actionset, action_message, rule_message);
+    }
 
-    if (action_message == NULL) {
-        message = apr_psprintf(msr->mp, "%s%s",
-            rule_message, msre_format_metadata(msr, actionset));
-    }
-    else {
-        message = apr_psprintf(msr->mp, "%s %s%s", action_message,
-            rule_message, msre_format_metadata(msr, actionset));
-    }
+    message = apr_pstrdup(msr->mp,
+        format_alert_message(msr, mptmp, actionset, action_message, rule_message));
+
+    apr_pool_destroy(mptmp);
 
     return message;
 }
@@ -67,9 +98,21 @@ void msc_alert(modsec_rec *msr, int level, msre_actionset *actionset, const char
 {
     assert(msr != NULL);
     assert(actionset != NULL);
-    const char *message = msc_alert_message(msr, actionset, action_message, rule_message);
+    apr_pool_t *mptmp = NULL;
 
-    msr_log(msr, level, "%s", message);
+    /* As in msc_alert_message(), but the message is only needed until it
+     * is logged: msr_log() copies what it keeps.
+     */
+    if (apr_pool_create(&mptmp, msr->mp) != APR_SUCCESS) {
+        msr_log(msr, level, "%s",
+            format_alert_message(msr, msr->mp, actionset, action_message, rule_message));
+        return;
+    }
+
+    msr_log(msr, level, "%s",
+        format_alert_message(msr, mptmp, actionset, action_message, rule_message));
+
+    apr_pool_destroy(mptmp);
 }
 
 #if 0
@@ -178,6 +221,24 @@ int msr_global_mutex_unlock(modsec_rec* msr, apr_global_mutex_t* lock, const cha
     return rc;
 }
 
+#ifdef WITH_CURL
+static apr_status_t modsecurity_curl_cleanup(void *data) {
+    curl_global_cleanup();
+    return APR_SUCCESS;
+}
+
+/**
+ * curl_global_init() paired with a curl_global_cleanup() when mp goes
+ * away. Every libcurl user in the module goes through here, so that
+ * curl_easy_init() never initialises libcurl without a matching cleanup.
+ */
+void modsecurity_curl_global_init(apr_pool_t *mp) {
+    curl_global_init(CURL_GLOBAL_ALL);
+    apr_pool_cleanup_register(mp, NULL, modsecurity_curl_cleanup,
+        apr_pool_cleanup_null);
+}
+#endif
+
 /**
  * Initialise the modsecurity engine. This function must be invoked
  * after configuration processing is complete as Apache needs to know the
@@ -192,14 +253,18 @@ int modsecurity_init(msc_engine *msce, apr_pool_t *mp) {
 #endif
 
     /**
-     * Notice that curl is initialized here but never cleaned up. First version
-     * of this implementation curl was initialized and cleaned for every
-     * utilization. Turns out that it was not only cleaning stuff that was
-     * utilized by Curl but also other OpenSSL stuff that was utilized by
-     * mod_ssl leading the SSL support to crash.
+     * curl_global_init() runs on every (re)start, so it has to be paired
+     * with curl_global_cleanup() when the configuration pool goes away,
+     * otherwise the TLS backend is initialised once more on each reload
+     * without ever being released. With a GnuTLS backed libcurl that
+     * exhausts the random source after a few thousand reloads (#3590).
+     *
+     * The cleanup is registered on the configuration pool, not called per
+     * utilisation as an early version did: with OpenSSL before 1.1.0 that
+     * tore down global OpenSSL state that mod_ssl was still using.
      */
 #ifdef WITH_CURL
-    curl_global_init(CURL_GLOBAL_ALL);
+    modsecurity_curl_global_init(mp);
 #endif
     /* Serial audit log mutex */
     rc = acquire_global_lock(&msce->auditlog_lock, mp);
@@ -323,6 +388,14 @@ static apr_status_t modsecurity_tx_cleanup(void *data) {
     /* XML processor cleanup. */
     if (msr->xml != NULL) xml_cleanup(msr);
 
+    /* Hash engine: the HTML tree from init_response_body_html_parser() is
+     * still there when hash_response_body_links() returned early (error,
+     * no hash rule configured). */
+    if (msr->crypto_html_tree != NULL) {
+        xmlFreeDoc(msr->crypto_html_tree);
+        msr->crypto_html_tree = NULL;
+    }
+
 #ifdef WITH_YAJL
     /* JSON processor cleanup. */
     if (msr->json != NULL) json_cleanup(msr);
@@ -332,13 +405,6 @@ static apr_status_t modsecurity_tx_cleanup(void *data) {
     modsecurity_request_body_clear(msr, &my_error_msg);
     if (my_error_msg != NULL) {
         msr_log(msr, 1, "%s", my_error_msg);
-    }
-
-    if (msr->msc_full_request_length > 0 &&
-            msr->msc_full_request_buffer != NULL) {
-        msr->msc_full_request_length = 0;
-        free(msr->msc_full_request_buffer);
-        msr->msc_full_request_buffer = NULL;
     }
 
 #if defined(WITH_LUA)
@@ -352,15 +418,21 @@ static apr_status_t modsecurity_tx_cleanup(void *data) {
         free(msr->stream_input_data);
         msr->stream_input_data = NULL;
         msr->stream_input_length = 0;
-#ifdef MSC_LARGE_STREAM_INPUT
         msr->stream_input_allocated_length = 0;
-#endif
     }
     if (msr->stream_output_data != NULL) {
         free(msr->stream_output_data);
         msr->stream_output_data = NULL;
         msr->stream_output_length = 0;
     }
+
+    /* The transaction pool is going away, but msr itself is allocated
+     * from r->pool and can still be found (e.g. by hook_error_log) while
+     * the cleanups of r->pool run. Code that can run at that point must
+     * check msr->mp before using it. This cleanup is registered first,
+     * so it runs last: keep this the last statement.
+     */
+    msr->mp = NULL;
 
     return APR_SUCCESS;
 }
@@ -543,6 +615,10 @@ apr_status_t modsecurity_tx_init(modsec_rec *msr) {
 
     msr->matched_rules = apr_array_make(msr->mp, 16, sizeof(void *));
     if (msr->matched_rules == NULL) return -1;
+    msr->matched_rules_seen = apr_hash_make(msr->mp);
+    if (msr->matched_rules_seen == NULL) return -1;
+    msr->rule_message_counts = apr_hash_make(msr->mp);
+    if (msr->rule_message_counts == NULL) return -1;
 
     msr->matched_var = (msc_string *)apr_pcalloc(msr->mp, sizeof(msc_string));
     if (msr->matched_var == NULL) return -1;

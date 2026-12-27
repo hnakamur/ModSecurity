@@ -52,11 +52,21 @@ struct multipart_part {
     unsigned int             tmp_file_size;
     /* files only, filename as supplied by the browser */
     char                    *filename;
+    char                    *filename_star;
+    /* decoded length of filename_star, which can hold NUL bytes */
+    int                      filename_star_len;
+    char                    *filename_charset;
+    char                    *filename_language;
 
     char                    *last_header_name;
     apr_table_t             *headers;
     char                    *last_header_line;
     apr_array_header_t      *header_lines;
+
+    /* value of the header being continued by folding, built in place */
+    char                    *folded_value;
+    apr_size_t               folded_value_len;
+    apr_size_t               folded_value_size;
 
     unsigned int             offset;
     unsigned int             length;
@@ -122,6 +132,20 @@ struct multipart_data {
      */
     char                     reserve[4];
 
+    /* Search for "--" + boundary in the middle of a line, across buffer
+     * boundaries: the delimiter, its KMP failure table, the number of
+     * delimiter bytes matched so far, the length of the current line, and
+     * whether the current buffer completed a match in the middle of a line
+     * or at the start of a line.
+     */
+    char                    *delim;
+    unsigned int             delim_len;
+    unsigned int            *delim_fail;
+    unsigned int             delim_matched;
+    apr_size_t               line_len;
+    int                      buf_delim_midline;
+    int                      buf_delim_linestart;
+
     int                      seen_data;
     int                      is_complete;
     int                      allow_process_partial;
@@ -129,17 +153,20 @@ struct multipart_data {
     int                      flag_error;
     int                      flag_data_before;
     int                      flag_data_after;
+    int                      flag_duplicate_part_header;
     int                      flag_header_folding;
     int                      flag_boundary_quoted;
     int                      flag_lf_line;
     int                      flag_crlf_line;
     int                      flag_unmatched_boundary;
+    int                      flag_unmatched_boundary_preamble;
     int                      flag_boundary_whitespace;
     int                      flag_missing_semicolon;
     int                      flag_invalid_quoting;
     int                      flag_invalid_part;
     int                      flag_invalid_header_folding;
     int                      flag_file_limit_exceeded;
+    int                      flag_nested_multipart;
 };
 
 
@@ -157,5 +184,7 @@ apr_status_t DSOLOCAL multipart_cleanup(modsec_rec *msr);
 int DSOLOCAL multipart_get_arguments(modsec_rec *msr, char *origin, apr_table_t *arguments);
 
 char DSOLOCAL *multipart_reconstruct_urlencoded_body_sanitize(modsec_rec *msr);
+
+int DSOLOCAL multipart_filenames_differ(const multipart_part *part);
 
 #endif

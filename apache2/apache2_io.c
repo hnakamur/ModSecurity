@@ -29,6 +29,33 @@
 static void dummy_free_func(void *data) {}
 #endif
 
+#if defined(VERSION_STANDALONE) || defined(VERSION_IIS) || defined(VERSION_NGINX)
+/* ap_map_http_request_error() lives in httpd itself (modules/http/
+ * http_filters.c), so builds that do not link against httpd need their own
+ * copy of it (#3451). */
+static int msc_ap_map_http_request_error(apr_status_t rv, int status)
+{
+    switch (rv) {
+    case AP_FILTER_ERROR:
+        return AP_FILTER_ERROR;
+
+    case APR_ENOSPC:
+        return HTTP_REQUEST_ENTITY_TOO_LARGE;
+
+    case APR_ENOTIMPL:
+        return HTTP_NOT_IMPLEMENTED;
+
+    case APR_TIMEUP:
+    case APR_ETIMEDOUT:
+        return HTTP_REQUEST_TIME_OUT;
+
+    default:
+        return status;
+    }
+}
+#define ap_map_http_request_error msc_ap_map_http_request_error
+#endif
+
 /**
  * This request filter will forward the previously stored
  * request body further down the chain (most likely to the
@@ -132,6 +159,7 @@ apr_status_t input_filter(ap_filter_t *f, apr_bucket_brigade *bb_out,
                 if(msr->stream_input_data != NULL) {
                     free(msr->stream_input_data);
                     msr->stream_input_data = NULL;
+                    msr->stream_input_allocated_length = 0;
                 }
             }
 
@@ -174,6 +202,17 @@ apr_status_t input_filter(ap_filter_t *f, apr_bucket_brigade *bb_out,
     }
 
     return APR_SUCCESS;
+}
+
+/**
+ * Returns 1 if httpd refused the request before ModSecurity inspected it and
+ * the transaction was created on its redirect to a local ErrorDocument.
+ */
+static int request_refused_by_server(request_rec *r) {
+    while (r->prev != NULL) {
+        r = r->prev;
+    }
+    return (apr_table_get(r->notes, NOTE_MSR_REFUSED) != NULL);
 }
 
 /**
@@ -220,6 +259,21 @@ apr_status_t read_request_body(modsec_rec *msr, char **error_msg) {
         apr_status_t rc;
 
         rc = ap_get_brigade(r->input_filters, bb_in, AP_MODE_READBYTES, APR_BLOCK_READ, HUGE_STRING_LEN);
+        if ((rc == APR_EOF)&&(request_refused_by_server(r))) {
+            /* httpd refused the request while reading it, and on HTTP/1.x
+             * it dropped the input then (ap_read_request(),
+             * die_unusable_input): a read returns EOF before any end of
+             * stream. The handler behind the ErrorDocument cannot read more
+             * than we did, so this is the end of the body.
+             */
+            if (msr->txcfg->debuglog_level >= 4) {
+                msr_log(msr, 4, "Input filter: End of input of a request the "
+                    "server refused (%" APR_SIZE_T_FMT " bytes read), taken as "
+                    "the end of the request body.", msr->reqbody_length);
+            }
+            apr_brigade_cleanup(bb_in);
+            break;
+        }
         if (rc != APR_SUCCESS) {
             /* NOTE Apache returns AP_FILTER_ERROR here when the request is
              *      too large and APR_EGENERAL when the client disconnects.
@@ -261,21 +315,21 @@ apr_status_t read_request_body(modsec_rec *msr, char **error_msg) {
 
             /* Check request body limit (should only trigger on chunked requests). */
             if (msr->reqbody_length + buflen > (apr_size_t)msr->txcfg->reqbody_limit) {
-                if((msr->txcfg->is_enabled == MODSEC_ENABLED) && (msr->txcfg->if_limit_action == REQUEST_BODY_LIMIT_ACTION_REJECT)) {
+                if((msr->txcfg->is_enabled == MODSEC_ENABLED) && (msc_reqbody_limit_action(msr) == REQUEST_BODY_LIMIT_ACTION_REJECT)) {
                     *error_msg = apr_psprintf(msr->mp, "Request body is larger than the "
                             "configured limit (%ld).", msr->txcfg->reqbody_limit);
                     return HTTP_REQUEST_ENTITY_TOO_LARGE;
-                } else if((msr->txcfg->is_enabled == MODSEC_ENABLED) && (msr->txcfg->if_limit_action == REQUEST_BODY_LIMIT_ACTION_PARTIAL)) {
+                } else if((msr->txcfg->is_enabled == MODSEC_ENABLED) && (msc_reqbody_limit_action(msr) == REQUEST_BODY_LIMIT_ACTION_PARTIAL)) {
 
                     *error_msg = apr_psprintf(msr->mp, "Request body is larger than the "
                             "configured limit (%ld).", msr->txcfg->reqbody_limit);
 
-                } else if ((msr->txcfg->is_enabled == MODSEC_DETECTION_ONLY) && (msr->txcfg->if_limit_action == REQUEST_BODY_LIMIT_ACTION_PARTIAL)){
+                } else if ((msr->txcfg->is_enabled == MODSEC_DETECTION_ONLY) && (msc_reqbody_limit_action(msr) == REQUEST_BODY_LIMIT_ACTION_PARTIAL)){
 
                     *error_msg = apr_psprintf(msr->mp, "Request body is larger than the "
                             "configured limit (%ld).", msr->txcfg->reqbody_limit);
 
-                } else if ((msr->txcfg->is_enabled == MODSEC_DETECTION_ONLY) && (msr->txcfg->if_limit_action == REQUEST_BODY_LIMIT_ACTION_REJECT)){
+                } else if ((msr->txcfg->is_enabled == MODSEC_DETECTION_ONLY) && (msc_reqbody_limit_action(msr) == REQUEST_BODY_LIMIT_ACTION_REJECT)){
 
                     *error_msg = apr_psprintf(msr->mp, "Request body is larger than the "
                             "configured limit (%ld).", msr->txcfg->reqbody_limit);
@@ -292,12 +346,10 @@ apr_status_t read_request_body(modsec_rec *msr, char **error_msg) {
             if (msr->txcfg->stream_inbody_inspection == 1)   {
 #ifndef MSC_LARGE_STREAM_INPUT
                 msr->stream_input_length+=buflen;
-                modsecurity_request_body_to_stream(msr, buf, buflen, error_msg);
-#else
+#endif
                 if (modsecurity_request_body_to_stream(msr, buf, buflen, error_msg) < 0) {
                     return HTTP_INTERNAL_SERVER_ERROR;
                 }
-#endif
             }
 
             if (msr->reqbody_length + buflen > (apr_size_t)msr->txcfg->reqbody_limit) {
@@ -326,12 +378,17 @@ apr_status_t read_request_body(modsec_rec *msr, char **error_msg) {
 
             if (buflen != 0) {
                 int rcbs = modsecurity_request_body_store(msr, buf, buflen, error_msg);
+
+                if (msr->reqbody_length > (apr_size_t)msr->txcfg->reqbody_limit && msc_reqbody_limit_action(msr) == REQUEST_BODY_LIMIT_ACTION_PARTIAL) {
+                    finished_reading = 1;
+                }
+
                 if (rcbs < 0) {
                     if (rcbs == -5) {
                         return HTTP_REQUEST_ENTITY_TOO_LARGE;
                     }
 
-                    if ((msr->txcfg->is_enabled == MODSEC_ENABLED) && (msr->txcfg->if_limit_action == REQUEST_BODY_LIMIT_ACTION_REJECT)) {
+                    if((msr->txcfg->is_enabled == MODSEC_ENABLED) && (msc_reqbody_limit_action(msr) == REQUEST_BODY_LIMIT_ACTION_REJECT)) {
                         return HTTP_INTERNAL_SERVER_ERROR;
                     }
                 }
@@ -375,14 +432,14 @@ apr_status_t read_request_body(modsec_rec *msr, char **error_msg) {
  * in order to determine whether output buffering should
  * run or not.
  */
-static int output_filter_should_run(modsec_rec *msr, request_rec *r) {
+static int output_filter_should_run(modsec_rec *msr, request_rec *r, int log_messages) {
     assert(msr != NULL);
     assert(r != NULL);
     char *content_type = NULL;
 
     /* Check configuration. */
     if (msr->txcfg->resbody_access != 1) {
-        if (msr->txcfg->debuglog_level >= 4) {
+        if (log_messages && msr->txcfg->debuglog_level >= 4) {
             msr_log(msr, 4, "Output filter: Response body buffering is not enabled.");
         }
 
@@ -392,7 +449,9 @@ static int output_filter_should_run(modsec_rec *msr, request_rec *r) {
     /* Check MIME type. */
 
     if ((msr->txcfg->of_mime_types == NULL)||(msr->txcfg->of_mime_types == NOT_SET_P)) {
-        msr_log(msr, 1, "Output filter: MIME type structures corrupted (internal error).");
+        if (log_messages) {
+            msr_log(msr, 1, "Output filter: MIME type structures corrupted (internal error).");
+        }
         return -1;
     }
 
@@ -414,6 +473,14 @@ static int output_filter_should_run(modsec_rec *msr, request_rec *r) {
             *p = '\0';
         }
 
+        /* ... or "text/html ; charset=xyz": the media type does not
+         * include the optional whitespace (SP, HTAB) around it.
+         */
+        while ((*content_type == ' ') || (*content_type == '\t')) content_type++;
+        p = content_type + strlen(content_type);
+        while ((p > content_type) && ((*(p - 1) == ' ') || (*(p - 1) == '\t'))) p--;
+        *p = '\0';
+
         strtolower_inplace((unsigned char *)content_type);
 
         if (strcmp(content_type, "text/html") == 0) {
@@ -428,40 +495,39 @@ static int output_filter_should_run(modsec_rec *msr, request_rec *r) {
 
     if (apr_table_get(msr->txcfg->of_mime_types, content_type) != NULL) return 1;
 
-    msr_log(msr, 4, "Output filter: Not buffering response body for unconfigured MIME type \"%s\".", content_type);
+    if (log_messages) {
+        msr_log(msr, 4, "Output filter: Not buffering response body for unconfigured MIME type \"%s\".", content_type);
+    }
 
     return 0;
 }
 
 /**
- * Initialises the output filter.
+ * Decides from the configuration and the response headers whether the
+ * output filter observes the response body. Returns 1 to observe it, 0 not
+ * to, -1 on error and -2 when the Content-Length is over the limit and the
+ * limit action is Reject (the response is then rejected without reading the
+ * body). output_filter_init() uses it, and so does a connector that buffers
+ * the response body itself (the IIS module, through
+ * modsecResponseBodyBufferSize()) before it buffers anything; that call
+ * passes log_messages 0, so that the messages of the decision are logged
+ * once, by the filter.
  */
-static apr_status_t output_filter_init(modsec_rec *msr, ap_filter_t *f,
-        apr_bucket_brigade *bb_in)
-{
+int output_filter_check(modsec_rec *msr, request_rec *r, int log_messages) {
     assert(msr != NULL);
-    assert(f != NULL);
-    request_rec *r = f->r;
+    assert(r != NULL);
     const char *s_content_length = NULL;
-    apr_status_t rc;
+    int rc;
 
-    assert(msr != NULL);
-    msr->of_brigade = apr_brigade_create(msr->mp, f->c->bucket_alloc);
-    if (msr->of_brigade == NULL) {
-        msr_log(msr, 1, "Output filter: Failed to create brigade.");
-        return -1;
-    }
-    msr->of_status = OF_STATUS_IN_PROGRESS;
-
-    rc = output_filter_should_run(msr, r);
-    if (rc < 0) return -1; /* output_filter_should_run() generates error msg */
+    rc = output_filter_should_run(msr, r, log_messages);
+    if (rc < 0) return -1; /* output_filter_should_run() logs it if log_messages */
     if (rc == 0) return 0;
 
     /* Do not check the output limit if we are willing to
      * process partial response bodies.
      */
 
-    if (msr->txcfg->of_limit_action == RESPONSE_BODY_LIMIT_ACTION_PARTIAL) {
+    if (msc_resbody_limit_action(msr) == RESPONSE_BODY_LIMIT_ACTION_PARTIAL) {
         return 1;
     }
 
@@ -479,14 +545,16 @@ static apr_status_t output_filter_init(modsec_rec *msr, ap_filter_t *f,
         long int len;
 
         len = strtol(s_content_length, NULL, 10);
-        if ((len == LONG_MIN)||(len == LONG_MAX)||(len < 0)||(len >= 1073741824)) {
-            msr_log(msr, 1, "Output filter: Invalid Content-Length: %s", log_escape_nq(r->pool,
-                        (char *)s_content_length));
+        if ((len == LONG_MIN)||(len == LONG_MAX)||(len < 0)||(len >= RESPONSE_BODY_HARD_LIMIT)) {
+            if (log_messages) {
+                msr_log(msr, 1, "Output filter: Invalid Content-Length: %s", log_escape_nq(r->pool,
+                            (char *)s_content_length));
+            }
             return -1; /* Invalid. */
         }
 
         if (len == 0) {
-            if (msr->txcfg->debuglog_level >= 4) {
+            if (log_messages && msr->txcfg->debuglog_level >= 4) {
                 msr_log(msr, 4, "Output filter: Skipping response since Content-Length is zero.");
             }
 
@@ -494,14 +562,35 @@ static apr_status_t output_filter_init(modsec_rec *msr, ap_filter_t *f,
         }
 
         if (len > msr->txcfg->of_limit) {
-            msr_log(msr, 1, "Output filter: Content-Length (%s) over the limit (%ld).",
-                    log_escape_nq(r->pool, (char *)s_content_length), msr->txcfg->of_limit);
+            if (log_messages) {
+                msr_log(msr, 1, "Output filter: Content-Length (%s) over the limit (%ld).",
+                        log_escape_nq(r->pool, (char *)s_content_length), msr->txcfg->of_limit);
+            }
             msr->outbound_error = 1;
             return -2; /* Over the limit. */
         }
     }
 
     return 1;
+}
+
+/**
+ * Initialises the output filter.
+ */
+static apr_status_t output_filter_init(modsec_rec *msr, ap_filter_t *f,
+        apr_bucket_brigade *bb_in)
+{
+    assert(msr != NULL);
+    assert(f != NULL);
+
+    msr->of_brigade = apr_brigade_create(msr->mp, f->c->bucket_alloc);
+    if (msr->of_brigade == NULL) {
+        msr_log(msr, 1, "Output filter: Failed to create brigade.");
+        return -1;
+    }
+    msr->of_status = OF_STATUS_IN_PROGRESS;
+
+    return output_filter_check(msr, f->r, 1);
 }
 
 /**
@@ -554,7 +643,7 @@ static apr_status_t send_of_brigade(modsec_rec *msr, ap_filter_t *f) {
 static void inject_content_to_of_brigade(modsec_rec *msr, ap_filter_t *f) {
     assert(msr != NULL);
     assert(f != NULL);
-    apr_bucket *b;
+    apr_bucket *b, *next;
 
     if (msr->txcfg->content_injection_enabled && msr->stream_output_data != NULL) {
         apr_bucket *bucket_ci = NULL;
@@ -562,7 +651,10 @@ static void inject_content_to_of_brigade(modsec_rec *msr, ap_filter_t *f) {
         bucket_ci = apr_bucket_heap_create(msr->stream_output_data,
                 msr->stream_output_length, NULL, f->r->connection->bucket_alloc);
 
-        for (b = APR_BRIGADE_FIRST(msr->of_brigade); b != APR_BRIGADE_SENTINEL(msr->of_brigade); b = APR_BUCKET_NEXT(b))  {
+        /* The next bucket is taken before the current one is deleted:
+         * apr_bucket_delete() frees it. */
+        for (b = APR_BRIGADE_FIRST(msr->of_brigade); b != APR_BRIGADE_SENTINEL(msr->of_brigade); b = next)  {
+            next = APR_BUCKET_NEXT(b);
             if(!APR_BUCKET_IS_METADATA(b))
                 apr_bucket_delete(b);
         }
@@ -597,10 +689,18 @@ static void prepend_content_to_of_brigade(modsec_rec *msr, ap_filter_t *f) {
 }
 
 /**
- *
+ * Flattens the response body read so far into resbody_data and, with
+ * SecStreamOutBodyInspection, into stream_output_data. The hash engine runs
+ * only on a whole response to which a SecHashMethod* applies; otherwise
+ * STREAM_OUTPUT_BODY gets a plain copy. A partial body (over
+ * SecResponseBodyLimit with ProcessPartial) is sent as it is. Without a hash
+ * method nothing on the page can be hashed, and the page is not parsed: the
+ * decisions not to rewrite a page are logged at level 3, which must not
+ * happen for every HTML response.
  */
-static int flatten_response_body(modsec_rec *msr) {
+static int flatten_response_body(modsec_rec *msr, int partial) {
     apr_status_t rc;
+    int hash_body;
 
     msr->resbody_status = RESBODY_STATUS_READ_BRIGADE;
 
@@ -626,7 +726,15 @@ static int flatten_response_body(modsec_rec *msr) {
     msr->resbody_data[msr->resbody_length] = '\0';
     msr->resbody_status = RESBODY_STATUS_READ;
 
-    if (msr->txcfg->stream_outbody_inspection && msr->txcfg->hash_is_enabled == HASH_DISABLED)  {
+    hash_body = (msr->txcfg->hash_is_enabled == HASH_ENABLED) && !partial
+        && response_body_has_hash_method(msr);
+
+    if (msr->txcfg->stream_outbody_inspection && !hash_body) {
+        if ((msr->txcfg->hash_is_enabled == HASH_ENABLED) && !partial
+                && (msr->txcfg->debuglog_level >= 4)) {
+            msr_log(msr, 4, "Output filter: No SecHashMethod applies to the response body, "
+                    "it is not parsed.");
+        }
 
         msr->stream_output_length = msr->resbody_length;
 
@@ -638,9 +746,10 @@ static int flatten_response_body(modsec_rec *msr) {
 
         memcpy(msr->stream_output_data, msr->resbody_data, msr->stream_output_length);
         msr->stream_output_data[msr->stream_output_length] = '\0';
-    } else if (msr->txcfg->stream_outbody_inspection && msr->txcfg->hash_is_enabled == HASH_ENABLED)    {
+    } else if (msr->txcfg->stream_outbody_inspection && hash_body)    {
         int retval = 0;
         apr_time_t time1 = apr_time_now();
+        int injected = 0;
 
         retval = init_response_body_html_parser(msr);
 
@@ -649,8 +758,15 @@ static int flatten_response_body(modsec_rec *msr) {
             if(retval > 0) {
                 retval = inject_hashed_response_body(msr, retval);
                 if(retval < 0){
-                    msr_log(msr, 1, "inject_hashed_response_body: Unable to inject hash into response body. Returning response without changes." );
-                }else{
+                    if (msr->stream_output_data == NULL) {
+                        /* No buffer is left for the original body either:
+                         * the response fails below. */
+                        msr_log(msr, 1, "inject_hashed_response_body: Unable to inject hash into response body. The response fails." );
+                    } else {
+                        msr_log(msr, 1, "inject_hashed_response_body: Unable to inject hash into response body. Returning response without changes." );
+                    }
+                }else if (retval > 0) {
+                    injected = 1;
                     if (msr->txcfg->debuglog_level >= 4) {
                         msr_log(msr, 4, "Hash completed in %" APR_TIME_T_FMT " usec.", (apr_time_now() - time1));
                     }
@@ -658,6 +774,12 @@ static int flatten_response_body(modsec_rec *msr) {
 
             }
         }
+
+        /* hash_response_body_links() sets of_stream_changed for every link
+         * it hashes, also when it fails later (an XPath error, too many
+         * links) and the page is not injected: stream_output_data then
+         * holds no body yet, the original one is copied in below. */
+        if (!injected) msr->of_stream_changed = 0;
 
         if(msr->of_stream_changed == 0) {
             msr->stream_output_length = msr->resbody_length;
@@ -677,12 +799,78 @@ static int flatten_response_body(modsec_rec *msr) {
 }
 
 /**
+ * Runs a response phase with msr->r pointing at the first request of the
+ * transaction. After an internal redirect (per-directory RewriteRule, local
+ * ErrorDocument, mod_actions, CGI local redirect) the response comes from a
+ * later request, but REQUEST_URI, REQUEST_FILENAME, PATH_INFO and the other
+ * request variables are read from msr->r, and phases 1 and 2 see the request
+ * the client sent (hook_request_late()). Phases 3 and 4 must see the same
+ * request. Response headers, content injection and the interception stay
+ * with the request being processed (r); RESPONSE_CONTENT_TYPE,
+ * RESPONSE_CONTENT_LENGTH and setenv reach it through msr->r_response.
+ */
+static apr_status_t process_response_phase(modsec_rec *msr, request_rec *r,
+    unsigned int phase)
+{
+    request_rec *origr = r;
+    apr_status_t rc;
+
+    while (origr->prev != NULL) {
+        origr = origr->prev;
+    }
+
+    msr->r = origr;
+    msr->r_response = r;
+    rc = modsecurity_process_phase(msr, phase);
+    msr->r_response = NULL;
+    msr->r = r;
+
+    return rc;
+}
+
+/**
+ * Updates the transaction from the response headers and runs phase
+ * RESPONSE_HEADERS, once per transaction. The output filter calls it on its
+ * first invocation. A connector that buffers the response body itself (the
+ * IIS module) calls it earlier, through modsecProcessResponseHeaders(), so
+ * that the ctl actions of phase RESPONSE_HEADERS are in effect when it
+ * decides how much of the body to buffer.
+ *
+ * Returns the result of modsecurity_process_phase(), or 0 if this already
+ * ran for the transaction.
+ */
+apr_status_t output_filter_process_headers(modsec_rec *msr, request_rec *r) {
+    assert(msr != NULL);
+    assert(r != NULL);
+
+    msr->r = r;
+
+    if (msr->of_headers_processed) {
+        return 0;
+    }
+    msr->of_headers_processed = 1;
+
+    /* Update our context from the request structure. */
+    msr->response_status = r->status;
+    msr->status_line = ((r->status_line != NULL)
+            ? r->status_line : ap_get_status_line(r->status));
+    msr->response_protocol = get_response_protocol(r);
+
+    if(msr->txcfg->crypto_hash_location_rx == 1 || msr->txcfg->crypto_hash_location_pm == 1)
+        modify_response_header(msr);
+
+    msr->response_headers = apr_table_overlay(msr->mp, r->err_headers_out, r->headers_out);
+
+    return process_response_phase(msr, r, PHASE_RESPONSE_HEADERS);
+}
+
+/**
  * Output filter.
  */
 apr_status_t output_filter(ap_filter_t *f, apr_bucket_brigade *bb_in) {
     request_rec *r = f->r;
     modsec_rec *msr = (modsec_rec *)f->ctx;
-    apr_bucket *bucket = NULL, *eos_bucket = NULL;
+    apr_bucket *bucket = NULL, *eos_bucket = NULL, *first_unread_bucket = NULL;
     apr_status_t rc;
     int start_skipping = 0;
 
@@ -718,21 +906,14 @@ apr_status_t output_filter(ap_filter_t *f, apr_bucket_brigade *bb_in) {
 
     /* Initialise on first invocation */
     if (msr->of_status == OF_STATUS_NOT_STARTED) {
-        /* Update our context from the request structure. */
-        msr->r = r;
-        msr->response_status = r->status;
-        msr->status_line = ((r->status_line != NULL)
-                ? r->status_line : ap_get_status_line(r->status));
-        msr->response_protocol = get_response_protocol(r);
-
-        if(msr->txcfg->crypto_hash_location_rx == 1 || msr->txcfg->crypto_hash_location_pm == 1)
-            rc = modify_response_header(msr);
-
-        msr->response_headers = apr_table_overlay(msr->mp, r->err_headers_out, r->headers_out);
-
         /* Process phase RESPONSE_HEADERS */
-        rc = modsecurity_process_phase(msr, PHASE_RESPONSE_HEADERS);
+        rc = output_filter_process_headers(msr, r);
         if (rc < 0) { /* error */
+            /* The error response goes through this filter again
+             * (hook_insert_error_filter), and its status and headers
+             * have to be taken then, as before.
+             */
+            msr->of_headers_processed = 0;
             ap_remove_output_filter(f);
             return send_error_bucket(msr, f, HTTP_INTERNAL_SERVER_ERROR);
         }
@@ -823,35 +1004,20 @@ apr_status_t output_filter(ap_filter_t *f, apr_bucket_brigade *bb_in) {
         apr_size_t buflen;
 
         /* Look into response data if configured to do so,
-         * unless we've already processed a partial response.
+         * unless we've already processed a partial response
+         * or have just gone over the limit (each read of a pipe
+         * or file bucket inserts a new bucket for the rest, so
+         * reading on would pull the whole response into memory).
          */
-        if ((msr->of_skipping == 0)&&(!msr->of_partial)) { /* Observe the response data. */
-            /* Retrieve data from the bucket. */
-            rc = apr_bucket_read(bucket, &buf, &buflen, APR_BLOCK_READ);
-            if (rc != APR_SUCCESS) {
-                msr->of_status = OF_STATUS_COMPLETE;
-                msr->resbody_status = RESBODY_STATUS_ERROR;
-
-                msr_log(msr, 1, "Output filter: Failed to read bucket (rc %d): %s",
-                        rc, get_apr_error(r->pool, rc));
-
-                ap_remove_output_filter(f);
-                return send_error_bucket(msr, f, HTTP_INTERNAL_SERVER_ERROR);
-            }
-
-            if (msr->txcfg->debuglog_level >= 9) {
-                msr_log(msr, 9, "Output filter: Bucket type %s contains %" APR_SIZE_T_FMT " bytes.",
-                        bucket->type->name, buflen);
-            }
-
-            /* Check the response size. */
+        if ((msr->of_skipping == 0)&&(!msr->of_partial)&&(!start_skipping)) { /* Observe the response data. */
+            /* Check the response size before reading more of it. */
             if (msr->resbody_length > (apr_size_t)msr->txcfg->of_limit) {
                 /* The size of the response is larger than what we're
                  * ready to accept. We need to decide what we want to do
                  * about it.
                  */
                 msr->outbound_error = 1;
-                if (msr->txcfg->of_limit_action == RESPONSE_BODY_LIMIT_ACTION_REJECT) {
+                if (msc_resbody_limit_action(msr) == RESPONSE_BODY_LIMIT_ACTION_REJECT) {
                     /* Reject response. */
                     msr_log(msr, 1, "Output filter: Response body too large (over limit of %ld, "
                             "total not specified).", msr->txcfg->of_limit);
@@ -862,8 +1028,11 @@ apr_status_t output_filter(ap_filter_t *f, apr_bucket_brigade *bb_in) {
                     ap_remove_output_filter(f);
                     return send_error_bucket(msr, f, HTTP_INTERNAL_SERVER_ERROR);
                 } else {
-                    /* Process partial response. */
+                    /* Process partial response; this bucket and the
+                     * ones after it are not read.
+                     */
                     start_skipping = 1;
+                    first_unread_bucket = bucket;
                     msr->resbody_length = msr->txcfg->of_limit;
 
                     if (msr->txcfg->debuglog_level >= 4) {
@@ -872,6 +1041,24 @@ apr_status_t output_filter(ap_filter_t *f, apr_bucket_brigade *bb_in) {
                     }
                 }
             } else {
+                /* Retrieve data from the bucket. */
+                rc = apr_bucket_read(bucket, &buf, &buflen, APR_BLOCK_READ);
+                if (rc != APR_SUCCESS) {
+                    msr->of_status = OF_STATUS_COMPLETE;
+                    msr->resbody_status = RESBODY_STATUS_ERROR;
+
+                    msr_log(msr, 1, "Output filter: Failed to read bucket (rc %d): %s",
+                            rc, get_apr_error(r->pool, rc));
+
+                    ap_remove_output_filter(f);
+                    return send_error_bucket(msr, f, HTTP_INTERNAL_SERVER_ERROR);
+                }
+
+                if (msr->txcfg->debuglog_level >= 9) {
+                    msr_log(msr, 9, "Output filter: Bucket type %s contains %" APR_SIZE_T_FMT " bytes.",
+                            bucket->type->name, buflen);
+                }
+
                 msr->resbody_length += buflen;
             }
         }
@@ -905,6 +1092,15 @@ apr_status_t output_filter(ap_filter_t *f, apr_bucket_brigade *bb_in) {
      * want to keep the response body.
      */
     if ((msr->of_skipping == 0)&&(msr->of_partial == 0)) {
+        apr_bucket_brigade *bb_unread = NULL;
+
+        /* Over the limit: keep only what we have read; the unread
+         * rest is not inspected and goes out with the partial body.
+         */
+        if (start_skipping) {
+            bb_unread = apr_brigade_split(bb_in, first_unread_bucket);
+        }
+
         ap_save_brigade(f, &msr->of_brigade, &bb_in, msr->mp);
 
         /* Do we need to process a partial response? */
@@ -919,7 +1115,7 @@ apr_status_t output_filter(ap_filter_t *f, apr_bucket_brigade *bb_in) {
                 msr->stream_output_data = (char *)malloc(msr->resbody_length+1);
             }
 
-            if (flatten_response_body(msr) < 0) {
+            if (flatten_response_body(msr, 1) < 0) {
                 if (msr->txcfg->stream_outbody_inspection)  {
                     if(msr->stream_output_data != NULL) {
                         free(msr->stream_output_data);
@@ -928,25 +1124,45 @@ apr_status_t output_filter(ap_filter_t *f, apr_bucket_brigade *bb_in) {
                 }
 
                 ap_remove_output_filter(f);
+                msr->of_status = OF_STATUS_COMPLETE;
+                apr_brigade_cleanup(bb_unread);
                 return send_error_bucket(msr, f, HTTP_INTERNAL_SERVER_ERROR);
             }
 
             /* Process phase RESPONSE_BODY */
-            rc = modsecurity_process_phase(msr, PHASE_RESPONSE_BODY);
+            rc = process_response_phase(msr, r, PHASE_RESPONSE_BODY);
             if (rc < 0) {
                 ap_remove_output_filter(f);
+                msr->of_status = OF_STATUS_COMPLETE;
+                apr_brigade_cleanup(bb_unread);
                 return send_error_bucket(msr, f, HTTP_INTERNAL_SERVER_ERROR);
             }
             if (rc > 0) {
                 int status = perform_interception(msr);
                 if (status != DECLINED) { /* DECLINED means we allow-ed the request. */
+                    /* Mark the filter complete, so that hook_insert_error_filter()
+                     * does not add it again for the error document: that would
+                     * send the buffered (denied) response body to the client.
+                     */
                     ap_remove_output_filter(f);
+                    msr->of_status = OF_STATUS_COMPLETE;
+                    apr_brigade_cleanup(bb_unread);
                     return send_error_bucket(msr, f, status);
                 }
             }
 
+            /* The partial body is sent as it is, never re-injected:
+             * do not leave a flag saying the stream replaces it.
+             */
+            msr->of_stream_changed = 0;
+
             /* Prepend content as necessary. */
             prepend_content_to_of_brigade(msr, f);
+
+            /* Send the unread rest in the same brigade, so that
+             * filters further down still see the whole response.
+             */
+            APR_BRIGADE_CONCAT(msr->of_brigade, bb_unread);
 
             if ((rc = send_of_brigade(msr, f)) != APR_SUCCESS) {
                 return rc;
@@ -984,8 +1200,11 @@ apr_status_t output_filter(ap_filter_t *f, apr_bucket_brigade *bb_in) {
 
     /* Process phase RESPONSE_BODY, but
      * only if it hasn't been processed already.
+     * A partial response has been flattened and gone through
+     * phase 4 (or skipped it after an interception) above,
+     * and has been sent since: do not flatten it again.
      */
-    if (msr->phase < PHASE_RESPONSE_BODY) {
+    if ((msr->phase < PHASE_RESPONSE_BODY)&&(!msr->of_partial)) {
 
         if (msr->txcfg->stream_outbody_inspection)  {
             if(msr->stream_output_data != NULL) {
@@ -996,7 +1215,7 @@ apr_status_t output_filter(ap_filter_t *f, apr_bucket_brigade *bb_in) {
             msr->stream_output_data = (char *)malloc(msr->resbody_length+1);
         }
 
-        if (flatten_response_body(msr) < 0) {
+        if (flatten_response_body(msr, 0) < 0) {
             if (msr->txcfg->stream_outbody_inspection)  {
                 if(msr->stream_output_data != NULL) {
                     free(msr->stream_output_data);
@@ -1008,7 +1227,7 @@ apr_status_t output_filter(ap_filter_t *f, apr_bucket_brigade *bb_in) {
             return send_error_bucket(msr, f, HTTP_INTERNAL_SERVER_ERROR);
         }
 
-        rc = modsecurity_process_phase(msr, PHASE_RESPONSE_BODY);
+        rc = process_response_phase(msr, r, PHASE_RESPONSE_BODY);
         if (rc < 0) {
             ap_remove_output_filter(f);
             return send_error_bucket(msr, f, HTTP_INTERNAL_SERVER_ERROR);

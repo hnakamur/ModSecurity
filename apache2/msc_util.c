@@ -21,6 +21,7 @@
 
 #include "msc_release.h"
 #include "msc_util.h"
+#include "msc_args_budget.h"
 
 #include <apr.h>
 #if APR_HAVE_ARPA_INET_H
@@ -59,10 +60,36 @@
 #define S_ISUID 04000
 #endif /* defined(WIN32 || NETWARE) */
 
-/* Base64 tables used in decodeBase64Ext */
-static const char b64_pad = '=';
-
+/* Base64 table used in decode_base64_ext(): the standard alphabet
+ * (RFC 4648, section 4) plus the URL-safe digits '-' (62) and '_' (63) of
+ * section 5, which t:base64DecodeExt reads since 2.9.15. Every other byte,
+ * including '=' and NUL, maps to a negative value and is skipped; the
+ * decoder no longer tells -1 (whitespace) and -2 (other bytes) apart.
+ */
 static const short b64_reverse_t[256] = {
+  -2, -2, -2, -2, -2, -2, -2, -2, -2, -1, -1, -2, -2, -1, -2, -2,
+  -2, -2, -2, -2, -2, -2, -2, -2, -2, -2, -2, -2, -2, -2, -2, -2,
+  -1, -2, -2, -2, -2, -2, -2, -2, -2, -2, -2, 62, -2, 62, -2, 63,
+  52, 53, 54, 55, 56, 57, 58, 59, 60, 61, -2, -2, -2, -2, -2, -2,
+  -2, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14,
+  15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, -2, -2, -2, -2, 63,
+  -2, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40,
+  41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, -2, -2, -2, -2, -2,
+  -2, -2, -2, -2, -2, -2, -2, -2, -2, -2, -2, -2, -2, -2, -2, -2,
+  -2, -2, -2, -2, -2, -2, -2, -2, -2, -2, -2, -2, -2, -2, -2, -2,
+  -2, -2, -2, -2, -2, -2, -2, -2, -2, -2, -2, -2, -2, -2, -2, -2,
+  -2, -2, -2, -2, -2, -2, -2, -2, -2, -2, -2, -2, -2, -2, -2, -2,
+  -2, -2, -2, -2, -2, -2, -2, -2, -2, -2, -2, -2, -2, -2, -2, -2,
+  -2, -2, -2, -2, -2, -2, -2, -2, -2, -2, -2, -2, -2, -2, -2, -2,
+  -2, -2, -2, -2, -2, -2, -2, -2, -2, -2, -2, -2, -2, -2, -2, -2,
+  -2, -2, -2, -2, -2, -2, -2, -2, -2, -2, -2, -2, -2, -2, -2, -2
+};
+
+/* Base64 table used in decode_base64_std(): the standard alphabet only
+ * (RFC 4648, section 4). '-' and '_' are skipped like every other byte
+ * outside it.
+ */
+static const short b64_std_reverse_t[256] = {
   -2, -2, -2, -2, -2, -2, -2, -2, -2, -1, -1, -2, -2, -1, -2, -2,
   -2, -2, -2, -2, -2, -2, -2, -2, -2, -2, -2, -2, -2, -2, -2, -2,
   -1, -2, -2, -2, -2, -2, -2, -2, -2, -2, -2, 62, -2, -2, -2, 63,
@@ -100,37 +127,46 @@ int swap_int32(int x) {
  * \param input Pointer to input data
  * \param input_len Input data length
  * \param changed Set if data is changed
+ * \param out_len Set to the length of the output, which contains no NUL byte
  *
  * \retval rval On Success
+ * \retval NULL If the output size cannot be represented or allocated
  */
-char *utf8_unicode_inplace_ex(apr_pool_t *mp, unsigned char *input, long int input_len, int *changed) {
+char *utf8_unicode_inplace_ex(apr_pool_t *mp, unsigned char *input, long int input_len, int *changed, apr_size_t *out_len) {
     int unicode_len = 0;
     unsigned int d = 0;
     unsigned char c, *utf;
     char *rval, *data;
-    unsigned int i, len;
-    unsigned int bytes_left = input_len;
+    apr_size_t i, len, bytes_left;
 
     assert(input != NULL);
+    assert(changed != NULL);
+    assert(out_len != NULL);
 
     *changed = 0;
-    /* RFC3629 states that UTF-8 are encoded using sequences of 1 to 4 octets. */
-    /* Max size per character should fit in 4 bytes (%u01020304) */
-    len = input_len * 10 + 1;
+    *out_len = 0;
+    /* The output grows by at most six bytes per input byte: a NUL becomes
+     * "%u0000". Multi-byte sequences produce at most eight bytes
+     * ("%u10ffff") from two to four input bytes, so they grow less per
+     * byte. Sized in apr_size_t so a large value cannot wrap the
+     * allocation; on a 32-bit build a value above about 682 MiB is refused
+     * instead. */
+    if (input_len < 0 || (apr_size_t)input_len > (APR_SIZE_MAX - 1) / 6) return NULL;
+    len = (apr_size_t)input_len * 6 + 1;
     data = rval = apr_palloc(mp, len);
     if (rval == NULL) return NULL;
 
-    for (i = 0; i < bytes_left;) {
+    for (i = 0; i < (apr_size_t)input_len;) {
+        bytes_left = input_len - i;
         unicode_len = 0; d = 0;
         utf = (unsigned char *)&input[i];
         c = *utf;
 
         /* If first byte begins with binary 0 it may be single byte encoding */
         if ((c & 0x80) == 0) {
-            if (c == 0) {
-                unicode_len = 2;
-                d = utf[1];
-            }
+            /* NUL is encoded as %u0000 and advances by one byte, so it never
+             * consumes the byte that follows it */
+            if (c == 0) unicode_len = 1;
         }
         /* If first byte begins with binary 110 it is two byte encoding*/
         else if ((c & 0xE0) == 0xC0) {
@@ -178,6 +214,8 @@ char *utf8_unicode_inplace_ex(apr_pool_t *mp, unsigned char *input, long int inp
         }
         /* invalid UTF-8 character number range (RFC 3629) */
         if ((d >= 0xD800) && (d <= 0xDFFF)) unicode_len = UNICODE_ERROR_RESTRICTED_CHARACTER;
+        /* restrict characters to UTF-8 range (U+0000 - U+10FFFF) */
+        if ((unicode_len == 4) && (d > 0x10FFFF)) unicode_len = UNICODE_ERROR_RESTRICTED_CHARACTER;
         /* check for overlong */
         if ((unicode_len == 4) && (d < 0x010000)) unicode_len = UNICODE_ERROR_OVERLONG_CHARACTER;
         /* three byte could be represented with less bytes */
@@ -187,8 +225,8 @@ char *utf8_unicode_inplace_ex(apr_pool_t *mp, unsigned char *input, long int inp
 
         if (unicode_len > 0) {
             i += unicode_len;
-            sprintf(data, "%%u%04x", d);
-            data += 6;
+            /* code points above U+FFFF need five or six hex digits */
+            data += snprintf(data, len - (data - rval), "%%u%04x", d);
             *changed = 1;
         }
         else {
@@ -199,6 +237,7 @@ char *utf8_unicode_inplace_ex(apr_pool_t *mp, unsigned char *input, long int inp
     }
 
     *data = '\0';
+    *out_len = (apr_size_t)(data - rval);
     return rval;
 }
 
@@ -448,33 +487,30 @@ int parse_boolean(const char *input) {
     return -1;
 }
 
-/** \brief Decode Base64 data with special chars
+/** \brief Decode Base64 data, skipping every byte outside the alphabet
  *
- * \param plain_text Pointer to plain text data
+ * \param plain_text Pointer to plain text data, at least input_len + 1 bytes
  * \param input Pointer to input data
  * \param input_len Input data length
  *
- * \retval 0 On failure
- * \retval string length On Success
+ * \retval decoded length (plain_text is always NUL-terminated)
  */
-int decode_base64_ext(char *plain_text, const unsigned char *input, int input_len)   {
+static int decode_base64_table(char *plain_text, const unsigned char *input,
+    int input_len, const short *table)
+{
     const unsigned char *encoded = input;
-    int i = 0, j = 0, k = 0;
+    int i = 0, j = 0;
     int ch = 0;
 
-    while ((ch = *encoded++) != '\0' && input_len-- > 0) {
-        if (ch == b64_pad) {
-            if (*encoded != '=' && (i % 4) == 1) {
-                return 0;
-            }
+    /* Decode the whole input as one stream of digits. Bytes outside the
+     * alphabet are skipped wherever they occur, so a stray '=' or NUL does
+     * not end decoding. Leftover digits at the end give one byte for two
+     * digits, two bytes for three, and nothing for a single one.
+     */
+    while (input_len-- > 0) {
+        ch = table[*encoded++];
+        if (ch < 0) {
             continue;
-        }
-
-        ch = b64_reverse_t[ch];
-        if (ch < 0 || ch == -1) {
-            continue;
-        } else if (ch == -2) {
-            return 0;
         }
         switch(i % 4) {
             case 0:
@@ -495,21 +531,25 @@ int decode_base64_ext(char *plain_text, const unsigned char *input, int input_le
         i++;
     }
 
-    k = j;
-    if (ch == b64_pad) {
-        switch(i % 4) {
-            case 1:
-                return 0;
-            case 2:
-                k++;
-            case 3:
-                plain_text[k] = 0;
-        }
-    }
-
     plain_text[j] = '\0';
 
     return j;
+}
+
+/** \brief Decode Base64 for t:base64DecodeExt: the standard alphabet plus
+ * the URL-safe digits '-' and '_'. See decode_base64_table().
+ */
+int decode_base64_ext(char *plain_text, const unsigned char *input, int input_len)
+{
+    return decode_base64_table(plain_text, input, input_len, b64_reverse_t);
+}
+
+/** \brief Decode Base64 for t:base64Decode: the standard alphabet only.
+ * See decode_base64_table().
+ */
+int decode_base64_std(char *plain_text, const unsigned char *input, int input_len)
+{
+    return decode_base64_table(plain_text, input, input_len, b64_std_reverse_t);
 }
 
 /** \brief Convert const char to int
@@ -852,33 +892,46 @@ char *file_dirname(apr_pool_t *p, const char *filename) {
  *
  */
 int sql_hex2bytes_inplace(unsigned char *data, int len) {
-    unsigned char *d, *begin = data;
+    unsigned char *d, *begin = data, *end;
 
     if ((data == NULL)||(len == 0)) return 0;
 
-    for( d = data; *data; *d++ = *data++) {
-        if ( *data != '0' ) continue;
-        if ( tolower(*++data) != 'x' ) {
-            data--;
+    /* The input is length-delimited, and a decoded byte may be NUL
+     * (0x00), so neither the scan nor the result length may depend on
+     * a terminating NUL.
+     */
+    end = data + len;
+    for( d = data; data < end; ) {
+        unsigned char *digits_end;
+
+        /* Keep "0x" if there is no hex digit after it. */
+        if ( (end - data < 3) || (data[0] != '0') || (tolower(data[1]) != 'x')
+            || !VALID_HEX(data[2]) )
+        {
+            *d++ = *data++;
             continue;
         }
 
-        data++;
+        data += 2;
 
-        // Do we need to keep "0x" if no hexa after?
-        if ( !VALID_HEX(data[0]) || !VALID_HEX(data[1]) ) {
-            data-=2;
-            continue;
+        for( digits_end = data; (digits_end < end) && VALID_HEX(*digits_end); digits_end++ );
+
+        /* An odd number of digits has an implied leading 0 (0x93c is
+         * 0x093c, 0x9 is 0x09), so the first digit is a byte of its own.
+         */
+        if ( (digits_end - data) % 2 ) {
+            *d++ = xsingle2c(data);
+            data++;
         }
 
-        while ( VALID_HEX(data[0]) && VALID_HEX(data[1]) )  {
+        while ( data < digits_end )  {
             *d++ = x2c(data);
             data += 2;
         }
     }
 
     *d = '\0';
-    return strlen((char *)begin);
+    return (int)(d - begin);
 }
 
 /**
@@ -1141,6 +1194,18 @@ char *log_escape_re(apr_pool_t *mp, const char *text) {
     return _log_escape(mp, (const unsigned char *)text, text ? strlen(text) : 0, 1, 1, 1);
 }
 
+/**
+ * Escapes text_length bytes for use as a literal in a PCRE pattern: every
+ * metacharacter outside a character class gets a backslash, and control
+ * (NUL included) and non-ASCII bytes are written as \xHH (\n, \r, \t as
+ * such). Callers must not compile the result with the EXTENDED option (white
+ * space and # are not escaped). log_escape_re() escapes fewer characters and
+ * is kept as it was for @validateHash and the debug log.
+ */
+char *log_escape_re_literal(apr_pool_t *mp, const char *text, unsigned long int text_length) {
+    return _log_escape(mp, (const unsigned char *)text, text_length, 1, 1, 2);
+}
+
 char *log_escape(apr_pool_t *mp, const char *text) {
     return _log_escape(mp, (const unsigned char *)text, text ? strlen(text) : 0, 1, 0, 0);
 }
@@ -1240,7 +1305,10 @@ char *log_escape_hex(apr_pool_t *mp, const unsigned char *text, unsigned long in
 }
 
 /**
- * Transform input into a form safe for logging.
+ * Transform input into a form safe for logging. escape_re 1 also escapes
+ * + . [ ] ( ) ? / (log_escape_re()); escape_re 2 escapes every regex
+ * metacharacter and writes backspace and vertical tab as \xHH
+ * (log_escape_re_literal()).
  */
 static char *_log_escape(apr_pool_t *mp, const unsigned char *input, unsigned long int input_len,
         int escape_quotes, int escape_colon, int escape_re)
@@ -1338,9 +1406,27 @@ static char *_log_escape(apr_pool_t *mp, const unsigned char *input, unsigned lo
                     *d++ = input[i];
                 }
                 break;
+            case '*' :
+            case '|' :
+            case '^' :
+            case '$' :
+            case '{' :
+            case '}' :
+                if (escape_re == 2) {
+                    *d++ = '\\';
+                }
+                *d++ = input[i];
+                break;
             case '\b' :
                 *d++ = '\\';
-                *d++ = 'b';
+                if (escape_re == 2) {
+                    /* In a regex, \b is a word boundary. */
+                    *d++ = 'x';
+                    c2x(input[i], d);
+                    d += 2;
+                } else {
+                    *d++ = 'b';
+                }
                 break;
             case '\n' :
                 *d++ = '\\';
@@ -1356,7 +1442,14 @@ static char *_log_escape(apr_pool_t *mp, const unsigned char *input, unsigned lo
                 break;
             case '\v' :
                 *d++ = '\\';
-                *d++ = 'v';
+                if (escape_re == 2) {
+                    /* In a regex, \v is any vertical white space. */
+                    *d++ = 'x';
+                    c2x(input[i], d);
+                    d += 2;
+                } else {
+                    *d++ = 'v';
+                }
                 break;
             case '\\' :
                 *d++ = '\\';
@@ -1636,6 +1729,14 @@ int urldecode_uni_nonstrict_inplace_ex(unsigned char *input, long int input_len,
  * IMP1 Assumes NUL-terminated
  */
 int urldecode_nonstrict_inplace_ex(unsigned char *input, long int input_len, int *invalid_count, int *changed) {
+    return urldecode_nonstrict_inplace_ex_plus(input, input_len, 1, invalid_count, changed);
+}
+
+/**
+ *
+ * IMP1 Assumes NUL-terminated
+ */
+int urldecode_nonstrict_inplace_ex_plus(unsigned char *input, long int input_len, int plus_to_space, int *invalid_count, int *changed) {
     unsigned char *d = (unsigned char *)input;
     long int i, count;
 
@@ -1673,7 +1774,7 @@ int urldecode_nonstrict_inplace_ex(unsigned char *input, long int input_len, int
             }
         } else {
             /* Character is not a percent sign. */
-            if (input[i] == '+') {
+            if (plus_to_space && input[i] == '+') {
                 *d++ = ' ';
                 *changed = 1;
             } else {
@@ -1687,6 +1788,131 @@ int urldecode_nonstrict_inplace_ex(unsigned char *input, long int input_len, int
     *d = '\0';
 
     return count;
+}
+
+/* Named-entity table for t:htmlEntityDecode.
+ *
+ * Compared case-insensitively against the full extracted token; the length
+ * must match exactly unless the name is marked legacy (see below).  The
+ * original implementation only knew
+ * quot/amp/lt/gt/nbsp, which let inputs such as
+ * "javascript&colon;execute_my_code();" survive htmlEntityDecode and bypass
+ * rules matching "javascript:".  See GHSA-cxqf-vgrr-xxrv.
+ *
+ * The contents below are generated, not hand-curated: a hand-written list
+ * drifts from the specification (it is how &lcub;, &excl; and &Hat; came to
+ * be missing while &caret;, &hyphen; and &tilde; were mapped to ASCII
+ * characters the specification does not assign them).  Regenerate with:
+ *
+ *     curl -sSO https://html.spec.whatwg.org/entities.json
+ *     python3 tools/gen-html-entities.py entities.json
+ *
+ * NAMED_ENTITY derives the name length from the string literal at compile
+ * time so the name and len fields cannot drift out of sync.
+ *
+ * LEGACY_ENTITY marks the names the specification also lists without
+ * the semicolon.  Those end where the name is complete, whatever follows:
+ * HTML decoders read "&ltscript" as "<script".
+ */
+#define NAMED_ENTITY(name_lit, character) \
+    { (name_lit), sizeof(name_lit) - 1, (unsigned char)(character), 0 }
+#define LEGACY_ENTITY(name_lit, character) \
+    { (name_lit), sizeof(name_lit) - 1, (unsigned char)(character), 1 }
+
+static const struct {
+    const char *name;
+    size_t len;
+    unsigned char ch;
+    unsigned char legacy;
+} msc_html_named_entities[] = {
+    /* Generated by tools/gen-html-entities.py from
+     * https://html.spec.whatwg.org/entities.json -- do not edit by hand.
+     *
+     * Every entity expanding to a single code point in U+0000..U+007F,
+     * plus NBSP (U+00A0) and SOFT HYPHEN (U+00AD).  44 entries.
+     *
+     * Case-insensitive matching collapses these spec distinctions:
+     *   &GT; = U+003E wins over &Gt; = U+226B
+     *   &LT; = U+003C wins over &Lt; = U+226A
+     *   &colon; = U+003A wins over &Colon; = U+2237
+     *   &verbar; = U+007C wins over &Verbar; = U+2016
+     *   &vert; = U+007C wins over &Vert; = U+2016
+     *
+     * Prefix matching of LEGACY_ENTITY names wins over these:
+     *   &gtcc; &gtcir; &gtdot; &gtlpar; &gtquest; &gtrapprox; &gtrarr;
+     *   &gtrdot; &gtreqless; &gtreqqless; &gtrless; &gtrsim; &ltcc; &ltcir;
+     *   &ltdot; &lthree; &ltimes; &ltlarr; &ltquest; &ltri; &ltrie; &ltrif;
+     *   &ltrpar;
+     */
+    LEGACY_ENTITY("amp",             '&'),
+    NAMED_ENTITY("apos",             '\''),
+    NAMED_ENTITY("ast",              '*'),
+    NAMED_ENTITY("bsol",             '\\'),
+    NAMED_ENTITY("colon",            ':'),
+    NAMED_ENTITY("comma",            ','),
+    NAMED_ENTITY("commat",           '@'),
+    NAMED_ENTITY("diacriticalgrave", '`'),
+    NAMED_ENTITY("dollar",           '$'),
+    NAMED_ENTITY("equals",           '='),
+    NAMED_ENTITY("excl",             '!'),
+    NAMED_ENTITY("grave",            '`'),
+    LEGACY_ENTITY("gt",              '>'),
+    NAMED_ENTITY("hat",              '^'),
+    NAMED_ENTITY("lbrace",           '{'),
+    NAMED_ENTITY("lbrack",           '['),
+    NAMED_ENTITY("lcub",             '{'),
+    NAMED_ENTITY("lowbar",           '_'),
+    NAMED_ENTITY("lpar",             '('),
+    NAMED_ENTITY("lsqb",             '['),
+    LEGACY_ENTITY("lt",              '<'),
+    NAMED_ENTITY("midast",           '*'),
+    LEGACY_ENTITY("nbsp",            NBSP),
+    NAMED_ENTITY("newline",          '\n'),
+    NAMED_ENTITY("nonbreakingspace", NBSP),
+    NAMED_ENTITY("num",              '#'),
+    NAMED_ENTITY("percnt",           '%'),
+    NAMED_ENTITY("period",           '.'),
+    NAMED_ENTITY("plus",             '+'),
+    NAMED_ENTITY("quest",            '?'),
+    LEGACY_ENTITY("quot",            '\"'),
+    NAMED_ENTITY("rbrace",           '}'),
+    NAMED_ENTITY("rbrack",           ']'),
+    NAMED_ENTITY("rcub",             '}'),
+    NAMED_ENTITY("rpar",             ')'),
+    NAMED_ENTITY("rsqb",             ']'),
+    NAMED_ENTITY("semi",             ';'),
+    LEGACY_ENTITY("shy",             0xAD),
+    NAMED_ENTITY("sol",              '/'),
+    NAMED_ENTITY("tab",              '\t'),
+    NAMED_ENTITY("underbar",         '_'),
+    NAMED_ENTITY("verbar",           '|'),
+    NAMED_ENTITY("vert",             '|'),
+    NAMED_ENTITY("verticalline",     '|'),
+};
+
+#undef NAMED_ENTITY
+#undef LEGACY_ENTITY
+
+/* Returns the length of the entity name the token starts with, or 0 if there
+ * is none.  Only a legacy name may be followed by more of the token, and the
+ * longest such name wins.  A longer specification name that begins with a
+ * legacy name and is not in the table (&ltimes;) is read as the legacy name.
+ */
+static size_t msc_html_named_entity_lookup(const char *name, size_t name_len,
+                                           unsigned char *out) {
+    size_t n = sizeof(msc_html_named_entities) / sizeof(msc_html_named_entities[0]);
+    size_t i, found = 0;
+    for (i = 0; i < n; i++) {
+        size_t len = msc_html_named_entities[i].len;
+        if ((len == name_len ||
+             (len < name_len && msc_html_named_entities[i].legacy)) &&
+            len > found &&
+            strncasecmp(name, msc_html_named_entities[i].name, len) == 0) {
+            *out = msc_html_named_entities[i].ch;
+            found = len;
+        }
+    }
+    return found;
 }
 
 /**
@@ -1763,26 +1989,18 @@ int html_entities_decode_inplace(apr_pool_t *mp, unsigned char *input, int input
 
                 k = j;
                 while((j < input_len)&&(isalnum(input[j]))) j++;
-                if (j > k) { /* Do we have at least one digit? */
-                    char *x = apr_pstrmemdup(mp, (const char *)&input[k], j - k);
+                if (j > k) { /* Do we have at least one character? */
+                    unsigned char decoded = 0;
+                    size_t len = msc_html_named_entity_lookup(
+                            (const char *)&input[k], j - k, &decoded);
 
-                    /* Decode the entity. */
-                    /* ENH What about others? */
-                    if (strcasecmp(x, "quot") == 0) *d++ = '"';
-                    else
-                        if (strcasecmp(x, "amp") == 0) *d++ = '&';
-                        else
-                            if (strcasecmp(x, "lt") == 0) *d++ = '<';
-                            else
-                                if (strcasecmp(x, "gt") == 0) *d++ = '>';
-                                else
-                                    if (strcasecmp(x, "nbsp") == 0) *d++ = NBSP;
-                                    else {
-                                        /* We do no want to convert this entity, copy the raw data over. */
-                                        copy = j - k + 1;
-                                        goto HTML_ENT_OUT;
-                                    }
-
+                    if (len == 0) {
+                        /* Unknown entity: copy the raw data over. */
+                        copy = j - k + 1;
+                        goto HTML_ENT_OUT;
+                    }
+                    j = k + (int)len; /* The entity ends with its name. */
+                    *d++ = decoded;
                     count++;
 
                     /* Skip over the semicolon if it's there. */
@@ -1911,180 +2129,119 @@ int ansi_c_sequences_decode_inplace(unsigned char *input, int input_len) {
     return count;
 }
 
+/* A path separator: "/", and also a backslash for the Windows variant. */
+static int np_is_sep(unsigned char c, int win) {
+    return ((c == '/') || (win && (c == '\\'))) ? 1 : 0;
+}
+
 /**
+ * Normalise a path in place (t:normalizePath, t:normalizePathWin).
  *
- * IMP1 Assumes NUL-terminated
+ * The value is split into segments at "/" (and at "\" when win is set):
+ * - empty segments (repeated separators) and "." segments are removed;
+ * - a ".." segment removes the segment before it; in an absolute path
+ *   it cannot go above the root and is dropped, in a relative path a
+ *   ".." with nothing left to remove is kept (so "../a/../../b" keeps
+ *   both: "../../b"). Only a segment that is exactly ".." counts: a
+ *   name that merely ends in two dots ("win.ini..") is a regular name.
+ *
+ * The result has "/" as its only separator, starts with "/" when the
+ * input did (an absolute path that resolves to the root is "/", never
+ * empty), and ends with "/" when the input ended with a separator and
+ * at least one segment is left.
+ *
+ * The output is never longer than the input, and each byte is written
+ * at or before the position it was read from, so the work is done in
+ * place. The result is NUL terminated: input must have room for
+ * input_len + 1 bytes, as before.
+ *
+ * *changed is set to 1 exactly when the result differs from the input.
+ *
+ * ENH: Deal with UNC and drive letters?
  */
 int normalize_path_inplace(unsigned char *input, int input_len, int win, int *changed) {
-    unsigned char *src;
-    unsigned char *dst;
-    unsigned char *end;
-    int ldst = 0;
-    int hitroot = 0;
-    int done = 0;
-    int relative;
+    int r = 0;          /* read position */
+    int w = 0;          /* write position (w <= r) */
+    int base;           /* first output position after the root slash */
+    int nseg = 0;       /* segments in the output */
+    int nup = 0;        /* leading ".." segments kept in a relative path */
+    int absolute;
     int trailing;
+    int converted = 0;  /* a backslash separator was written as "/" */
 
     *changed = 0;
 
     /* Need at least one byte to normalize */
     if (input_len <= 0) return 0;
 
-    /*
-     * ENH: Deal with UNC and drive letters?
-     */
+    absolute = np_is_sep(input[0], win) ? 1 : 0;
+    trailing = np_is_sep(input[input_len - 1], win) ? 1 : 0;
 
-    src = dst = input;
-    end = input + (input_len - 1);
-    ldst = 1;
+    if (absolute) {
+        if (input[0] != '/') converted = 1;
+        input[w++] = '/';
+    }
+    base = w;
 
-    relative = ((*input == '/') || (win && (*input == '\\'))) ? 0 : 1;
-    trailing = ((*end == '/') || (win && (*end == '\\'))) ? 1 : 0;
+    while (r < input_len) {
+        int start;
+        int len;
 
+        /* Skip separators. */
+        while ((r < input_len) && np_is_sep(input[r], win)) r++;
+        if (r >= input_len) break;
 
-    while (!done && (src <= end) && (dst <= end)) {
-        /* Convert backslash to forward slash on Windows only. */
-        if (win) {
-            if (*src == '\\') {
-                *src = '/';
-                *changed = 1;
-            }
-            if ((src < end) && (*(src + 1) == '\\')) {
-                *(src + 1) = '/';
-                *changed = 1;
-            }
+        /* One segment: input[start .. start + len - 1]. */
+        start = r;
+        while ((r < input_len) && !np_is_sep(input[r], win)) r++;
+        len = r - start;
+
+        /* Self-reference: drop. */
+        if ((len == 1) && (input[start] == '.')) {
+            continue;
         }
 
-        /* Always normalize at the end of the input. */
-        if (src == end) {
-            done = 1;
-        }
-
-        /* Skip normalization if this is NOT the end of the path segment. */
-        else if (*(src + 1) != '/') {
-            goto copy; /* Skip normalization. */
-        }
-
-        /*** Normalize the path segment. ***/
-
-        /* Could it be an empty path segment? */
-        if ((src != end) && *src == '/') {
-            /* Ignore */
-            *changed = 1;
-            goto copy; /* Copy will take care of this. */
-        }
-
-        /* Could it be a back or self reference? */
-        else if (*src == '.') {
-
-            /* Back-reference? */
-            if ((dst > input) && (*(dst - 1) == '.')) {
-                /* If a relative path and either our normalization has
-                 * already hit the rootdir, or this is a backref with no
-                 * previous path segment, then mark that the rootdir was hit
-                 * and just copy the backref as no normilization is possible.
-                 */
-                if (relative && (hitroot || ((dst - 2) <= input))) {
-                    hitroot = 1;
-
-                    goto copy; /* Skip normalization. */
-                }
-
-                /* Remove backreference and the previous path segment. */
-                dst -= 3;
-                while ((dst > input) && (*dst != '/')) {
-                    dst--;
-                }
-
-                /* But do not allow going above rootdir. */
-                if (dst <= input) {
-                    hitroot = 1;
-                    dst = input;
-
-                    /* Need to leave the root slash if this
-                     * is not a relative path and the end was reached
-                     * on a backreference.
-                     */
-                    if (!relative && (src == end)) {
-                        dst++;
-                    }
-                }
-
-                if (done) goto length; /* Skip the copy. */
-                src++;
-
-                *changed = 1;
+        /* Back-reference. */
+        if ((len == 2) && (input[start] == '.') && (input[start + 1] == '.')) {
+            if (nseg > nup) {
+                /* Remove the last segment and the separator before it. */
+                nseg--;
+                w--;
+                while ((w > base) && (input[w] != '/')) w--;
+                continue;
             }
-
-            /* Relative Self-reference? */
-            else if (dst == input) {
-                *changed = 1;
-
-                /* Ignore. */
-
-                if (done) goto length; /* Skip the copy. */
-                src++;
+            if (absolute) {
+                /* Never go above the root. */
+                continue;
             }
-
-            /* Self-reference? */
-            else if (*(dst - 1) == '/') {
-                *changed = 1;
-
-                /* Ignore. */
-
-                if (done) goto length; /* Skip the copy. */
-                dst--;
-                src++;
-            }
+            /* Relative path with nothing left to remove: keep "..". */
+            nup++;
         }
 
-        /* Found a regular path segment. */
-        else if (dst > input) {
-            hitroot = 0;
+        /* Copy the segment (memmove: source and target may overlap). */
+        if (nseg > 0) {
+            if (input[start - 1] != '/') converted = 1;
+            input[w++] = '/';
         }
-
-copy:
-        /*** Copy the byte if required. ***/
-
-        /* Skip to the last forward slash when multiple are used. */
-        if (*src == '/') {
-            unsigned char *oldsrc = src;
-
-            while (   (src < end)
-                    && ((*(src + 1) == '/') || (win && (*(src + 1) == '\\'))) )
-            {
-                src++;
-            }
-            if (oldsrc != src) *changed = 1;
-
-            /* Do not copy the forward slash to the root
-             * if it is not a relative path.  Instead
-             * move over the slash to the next segment.
-             */
-            if (relative && (dst == input)) {
-                src++;
-                goto length; /* Skip the copy */
-            }
-        }
-
-        *(dst++) = *(src++);
-
-length:
-        ldst = (dst - input);
+        if (w != start) memmove(input + w, input + start, len);
+        w += len;
+        nseg++;
     }
 
-    /* Make sure that there is not a trailing slash in the
-     * normalized form if there was not one in the original form.
-     */
-    if (!trailing && (dst > input) && *(dst - 1) == '/') {
-        ldst--;
-        dst--;
+    if (trailing && (nseg > 0)) {
+        if (input[input_len - 1] != '/') converted = 1;
+        input[w++] = '/';
     }
+
+    /* Nothing was removed exactly when the length is unchanged; then the
+     * only possible difference is a backslash written as "/".
+     */
+    *changed = ((w != input_len) || converted) ? 1 : 0;
 
     /* Always NUL terminate */
-    *dst = '\0';
+    input[w] = '\0';
 
-    return ldst;
+    return w;
 }
 
 char *modsec_build(apr_pool_t *mp) {
@@ -2227,6 +2384,11 @@ int css_decode_inplace(unsigned char *input, long int input_len) {
 
                     /* We must ignore a single whitespace after a hex escape */
                     if ((i + j < input_len) && isspace(input[i + j])) {
+                        /* CRLF is a single newline in CSS */
+                        if ((input[i + j] == '\r') && (i + j + 1 < input_len)
+                                && (input[i + j + 1] == '\n')) {
+                            j++;
+                        }
                         j++;
                     }
 
@@ -2236,9 +2398,18 @@ int css_decode_inplace(unsigned char *input, long int input_len) {
                 }
 
                 /* No hexadecimal digits after backslash */
-                else if (input[i] == '\n') {
-                    /* A newline character following backslash is ignored. */
+                else if ((input[i] == '\n') || (input[i] == '\f')) {
+                    /* A newline character following backslash is ignored.
+                     * CSS newlines are LF, CR, CRLF and FF. */
                     i++;
+                }
+
+                /* CR, or CRLF as a single newline, after backslash is ignored. */
+                else if (input[i] == '\r') {
+                    i++;
+                    if ((i < input_len) && (input[i] == '\n')) {
+                        i++;
+                    }
                 }
 
                 /* The character after backslash is not a hexadecimal digit, nor a newline. */
@@ -2317,8 +2488,13 @@ char *construct_single_var(modsec_rec *msr, char *name) {
             varname, param, msr, &my_error_msg);
     if (var == NULL) return NULL;
 
-    /* Generate variable. */
-    vx = generate_single_var(msr, var, NULL, NULL, msr->msc_rule_mptmp);
+    /* Generate variable. The rule pool is created only when
+     * the first rule runs, so it is NULL if no rule has run in
+     * this transaction (SecRuleEngine Off, no rule applies, or a
+     * context created by the error log hook).
+     */
+    vx = generate_single_var(msr, var, NULL, NULL,
+        (msr->msc_rule_mptmp != NULL) ? msr->msc_rule_mptmp : msr->mp);
     if (vx == NULL) return NULL;
 
     return (char *)vx->value;
@@ -2609,6 +2785,26 @@ int ip_tree_from_uri(TreeRoot **rtree, char *uri,
 }
 #endif
 
+/* At most this many bytes of a value that is not an address are echoed in
+ * the "bad specification" message: no textual address is longer (an IPv6
+ * address with a zone id included). */
+#define IPMATCH_ECHO_MAX 64
+
+/* The value is request data: escape it, so that it cannot end the message or
+ * the log line, and cut it at IPMATCH_ECHO_MAX bytes, so that a long value is
+ * not copied whole into the pool on every call. */
+static char *ipmatch_echo(apr_pool_t *mp, const char *value)
+{
+    unsigned long int len = 0;
+
+    while (len <= IPMATCH_ECHO_MAX && value[len] != '\0') len++;
+    if (len > IPMATCH_ECHO_MAX) {
+        return apr_pstrcat(mp, log_escape_ex(mp, value, IPMATCH_ECHO_MAX),
+            "...", NULL);
+    }
+    return log_escape_ex(mp, value, len);
+}
+
 int tree_contains_ip(apr_pool_t *mp, TreeRoot *rtree,
     const char *value, modsec_rec *msr, char **error_msg)
 {
@@ -2619,6 +2815,8 @@ int tree_contains_ip(apr_pool_t *mp, TreeRoot *rtree,
     struct in_addr in;
 #if APR_HAVE_IPV6
     struct in6_addr in6;
+    char unscoped[INET6_ADDRSTRLEN];
+    const char *zone = NULL;
 #endif
 
     if (rtree == NULL)
@@ -2626,10 +2824,37 @@ int tree_contains_ip(apr_pool_t *mp, TreeRoot *rtree,
         return 0;
     }
 
+#if APR_HAVE_IPV6
+    /* An IPv6 address may carry a zone id ("fe80::1%eth0", RFC 4007).
+     * inet_pton() does not accept it: compare the address without it. Only
+     * a short interface name or number counts as a zone id, after an address
+     * part with a ':' in it; any other value is left as it is (not an
+     * address). The value is echoed in the messages, so the zone id must not
+     * carry anything else. The longest zone id accepted is an interface
+     * name (IFNAMSIZ - 1 on Linux) or number. */
+#define IPMATCH_ZONE_MAX 15
+    zone = strchr(value, '%');
+    if (zone != NULL && (size_t)(zone - value) < sizeof(unscoped)
+        && memchr(value, ':', zone - value) != NULL) {
+        size_t i;
+
+        for (i = 1; i <= IPMATCH_ZONE_MAX
+            && ((zone[i] >= 'a' && zone[i] <= 'z')
+                || (zone[i] >= 'A' && zone[i] <= 'Z')
+                || (zone[i] >= '0' && zone[i] <= '9')
+                || zone[i] == '.' || zone[i] == '_' || zone[i] == '-'); i++);
+        if (i > 1 && zone[i] == '\0') {
+            memcpy(unscoped, value, zone - value);
+            unscoped[zone - value] = '\0';
+            value = unscoped;
+        }
+    }
+#endif
+
     if (strchr(value, ':') == NULL) {
         if (inet_pton(AF_INET, value, &(in.s_addr)) <= 0) {
             *error_msg = apr_psprintf(mp, "IPmatch: bad IPv4 " \
-                "specification \"%s\".", value);
+                "specification \"%s\".", ipmatch_echo(mp, value));
             return -1;
         }
 
@@ -2642,7 +2867,7 @@ int tree_contains_ip(apr_pool_t *mp, TreeRoot *rtree,
     else {
         if (inet_pton(AF_INET6, value, &(in6.s6_addr)) <= 0) {
             *error_msg = apr_psprintf(mp, "IPmatch: bad IPv6 " \
-                "specification \"%s\".", value);
+                "specification \"%s\".", ipmatch_echo(mp, value));
             return -1;
         }
 
@@ -2776,4 +3001,104 @@ const char* id_log(msre_rule* rule) {
     const char* id = rule->actionset->id;
     if (!id || id == NOT_SET_P || !*id) id = apr_psprintf(rule->ruleset->mp, "%s (%d)", rule->filename, rule->line_num);
         return id;
+}
+
+/**
+ * The JSON and XML body processors name every argument after the path of
+ * its parents, so each leaf repeats the keys (or element names) of all its
+ * ancestors, and a short body with long parent keys and many leaves
+ * produces arguments many times its own size. SecArgumentsLimit counts
+ * arguments, not bytes, and does not prevent that.
+ *
+ * The names and values a processor builds may take up at most
+ * max(MSC_ARGS_BUDGET_FACTOR * body, MSC_ARGS_BUDGET_FLOOR) bytes. The body
+ * size is the Content-Length of the request, at most the body and no-files
+ * limits, or the bytes handed to the parser so far if they are more or the
+ * request has no Content-Length. The processors get the body in pieces, so
+ * without the Content-Length (a chunked body) the limit only grows as the
+ * body is parsed and a body whose long names come first may be refused.
+ * The factor bounds what a large body can cost and is the one Coraza's
+ * JSON processor uses. The floor is higher than Coraza's 4096 bytes: every
+ * array element repeats its parent key, so a list of a few hundred small
+ * numbers under an ordinary key already takes more than 8 times the size
+ * of its body. No request is refused while its arguments take up at most
+ * 64 KiB.
+ */
+void msc_args_budget_init(msc_args_budget *budget, apr_off_t content_length,
+    long int body_limit, long int no_files_limit)
+{
+    apr_off_t expected = content_length;
+
+    assert(budget != NULL);
+    budget->body_len = 0;
+    budget->expected_len = 0;
+    budget->used = 0;
+    budget->exceeded = 0;
+    if ((body_limit > 0) && (expected > (apr_off_t)body_limit)) {
+        expected = (apr_off_t)body_limit;
+    }
+    if ((no_files_limit > 0) && (expected > (apr_off_t)no_files_limit)) {
+        expected = (apr_off_t)no_files_limit;
+    }
+    if (expected > 0) {
+        budget->expected_len = (apr_size_t)expected;
+    }
+}
+
+void msc_args_budget_add_body(msc_args_budget *budget, apr_size_t len) {
+    assert(budget != NULL);
+    if (len > ((apr_size_t)-1) - budget->body_len) {
+        budget->body_len = (apr_size_t)-1;
+    } else {
+        budget->body_len += len;
+    }
+}
+
+static apr_size_t msc_args_budget_body(const msc_args_budget *budget) {
+    return (budget->body_len > budget->expected_len)
+        ? budget->body_len : budget->expected_len;
+}
+
+static apr_size_t msc_args_budget_limit(const msc_args_budget *budget) {
+    apr_size_t body = msc_args_budget_body(budget);
+    apr_size_t limit;
+
+    if (body > ((apr_size_t)-1) / MSC_ARGS_BUDGET_FACTOR) {
+        limit = (apr_size_t)-1;
+    } else {
+        limit = body * MSC_ARGS_BUDGET_FACTOR;
+    }
+
+    return (limit < MSC_ARGS_BUDGET_FLOOR) ? MSC_ARGS_BUDGET_FLOOR : limit;
+}
+
+/**
+ * Counts name_len + value_len bytes against the budget. Returns 1, or 0
+ * (counts nothing and marks the budget exceeded) if they do not fit; once
+ * exceeded, it refuses everything.
+ */
+int msc_args_budget_charge(msc_args_budget *budget,
+    apr_size_t name_len, apr_size_t value_len)
+{
+    apr_size_t available;
+
+    assert(budget != NULL);
+    if (budget->exceeded) {
+        return 0;
+    }
+    available = msc_args_budget_limit(budget) - budget->used;
+    if ((name_len > available) || (value_len > available - name_len)) {
+        budget->exceeded = 1;
+        return 0;
+    }
+    budget->used += name_len + value_len;
+
+    return 1;
+}
+
+char *msc_args_budget_message(apr_pool_t *mp, const msc_args_budget *budget) {
+    assert(budget != NULL);
+    return apr_psprintf(mp, "Argument names and values exceed the limit of %"
+        APR_SIZE_T_FMT " bytes for a %" APR_SIZE_T_FMT " byte request body",
+        msc_args_budget_limit(budget), msc_args_budget_body(budget));
 }
