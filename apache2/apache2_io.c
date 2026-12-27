@@ -412,14 +412,12 @@ apr_status_t read_request_body(modsec_rec *msr, char **error_msg) {
 
     msr->if_status = IF_STATUS_WANTS_TO_RUN;
 
-    if (rcbe < 0) {
-        if (rcbe == -5) {
-            return HTTP_REQUEST_ENTITY_TOO_LARGE;
-        }
+    if (rcbe == -5) {
+        return HTTP_REQUEST_ENTITY_TOO_LARGE;
+    }
 
-        if ((msr->txcfg->is_enabled == MODSEC_ENABLED) && (msr->txcfg->if_limit_action == REQUEST_BODY_LIMIT_ACTION_REJECT)) {
-            return HTTP_INTERNAL_SERVER_ERROR;
-        }
+    if (rcbe < 0) {
+        return HTTP_INTERNAL_SERVER_ERROR;
     }
     return APR_SUCCESS;
 }
