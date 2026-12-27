@@ -249,7 +249,7 @@
 		-error => [ qr/Request body no files data length is larger than the configured limit \(16384\)\./, 1 ],
 	},
 	match_response => {
-		status => qr/^200$/,
+		status => qr/^403$/,
 	},
 	request => new HTTP::Request(
 		POST => "http://$ENV{SERVER_NAME}:$ENV{SERVER_PORT}/test.txt",
