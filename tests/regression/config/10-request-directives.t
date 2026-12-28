@@ -593,7 +593,7 @@
 		SecRequestBodyAccess On
 		SecRequestBodyLimitAction ProcessPartial
 		SecRequestBodyLimit 131072
-		SecRule MULTIPART_STRICT_ERROR "!\@eq 0" \\
+		SecRule MULTIPART_STRICT_ERROR "!\@eq 1" \\
 			"id:'200003',phase:2,t:none,log,deny,status:400, \\
 			msg:'Multipart request body failed strict validation: \\
 			PE %{REQBODY_PROCESSOR_ERROR}, \\
@@ -612,7 +612,7 @@
 			"id:'200004',phase:2,t:none,log,deny,msg:'Multipart parser detected a possible unmatched boundary.'"
 	),
 	match_log => {
-		-error => [ qr/Multipart parsing error: Multipart: Final boundary missing./, 1],
+		error => [ qr/Multipart parsing error: Multipart: Final boundary missing./, 1],
 	},
 	match_response => {
 		status => qr/^200$/,
@@ -688,7 +688,7 @@
 		SecRequestBodyAccess On
 		SecRequestBodyLimitAction ProcessPartial
 		SecRequestBodyLimit 69
-		SecRule REQBODY_ERROR "!\@eq 0" "id:'200001', phase:2,t:none,log,deny,status:400,msg:'Failed to parse request body.',logdata:'%{reqbody_error_msg}',severity:2"
+		SecRule REQBODY_ERROR "\@eq 0" "id:'200001', phase:2,t:none,log,deny,status:400,msg:'Expected final boundary missing error.',logdata:'%{reqbody_error_msg}',severity:2"
 		SecRule MULTIPART_NAME "bad_name" "id:'200002',phase:2,t:none,deny
 	),
 	match_response => {
@@ -720,7 +720,7 @@
 		SecRequestBodyAccess On
 		SecRequestBodyLimitAction ProcessPartial
 		SecRequestBodyLimit 58
-		SecRule REQBODY_ERROR "!\@eq 0" "id:'200001', phase:2,t:none,log,deny,status:400,msg:'Failed to parse request body.',logdata:'%{reqbody_error_msg}',severity:2"
+		SecRule REQBODY_ERROR "\@eq 0" "id:'200001', phase:2,t:none,log,deny,status:400,msg:'Expected final boundary missing error.',logdata:'%{reqbody_error_msg}',severity:2"
 		SecRule MULTIPART_NAME "bad_name" "id:'200002',phase:2,t:none,deny
 	),
 	match_response => {
@@ -749,7 +749,7 @@
 		SecRequestBodyAccess On
 		SecRequestBodyLimitAction ProcessPartial
 		SecRequestBodyLimit 91
-		SecRule REQBODY_ERROR "!\@eq 0" "id:'200001', phase:2,t:none,log,deny,status:400,msg:'Failed to parse request body.',logdata:'%{reqbody_error_msg}',severity:2"
+		SecRule REQBODY_ERROR "\@eq 0" "id:'200001', phase:2,t:none,log,deny,status:400,msg:'Expected final boundary missing error.',logdata:'%{reqbody_error_msg}',severity:2"
 		SecRule MULTIPART_FILENAME "bad_filename" "id:'200002',phase:2,t:none,deny
 	),
 	match_response => {
@@ -781,7 +781,7 @@
 		SecRequestBodyAccess On
 		SecRequestBodyLimitAction ProcessPartial
 		SecRequestBodyLimit 80
-		SecRule REQBODY_ERROR "!\@eq 0" "id:'200001', phase:2,t:none,log,deny,status:400,msg:'Failed to parse request body.',logdata:'%{reqbody_error_msg}',severity:2"
+		SecRule REQBODY_ERROR "\@eq 0" "id:'200001', phase:2,t:none,log,deny,status:400,msg:'Expected final boundary missing error.',logdata:'%{reqbody_error_msg}',severity:2"
 		SecRule MULTIPART_FILENAME "bad_filename" "id:'200002',phase:2,t:none,deny
 	),
 	match_response => {
@@ -1010,7 +1010,7 @@
 		SecRequestBodyAccess On
 		SecRequestBodyLimitAction ProcessPartial
 		SecRequestBodyLimit 114
-		SecRule REQBODY_ERROR "!\@eq 0" "id:'200001', phase:2,t:none,log,deny,status:400,msg:'Failed to parse request body.',logdata:'%{reqbody_error_msg}',severity:2"
+		SecRule REQBODY_ERROR "\@eq 0" "id:'200001', phase:2,t:none,log,deny,status:400,msg:'Expected final boundary missing error.',logdata:'%{reqbody_error_msg}',severity:2"
 		SecRule MULTIPART_PART_HEADERS:name1 "content-type:.*bad_type" "id:'200002',phase:2,t:none,t:lowercase,deny
 	),
 	match_log => {
@@ -1045,7 +1045,7 @@
 		SecRequestBodyAccess On
 		SecRequestBodyLimitAction ProcessPartial
 		SecRequestBodyLimit 115
-		SecRule REQBODY_ERROR "!\@eq 0" "id:'200001', phase:2,t:none,log,deny,status:400,msg:'Failed to parse request body.',logdata:'%{reqbody_error_msg}',severity:2"
+		SecRule REQBODY_ERROR "\@eq 0" "id:'200001', phase:2,t:none,log,deny,status:400,msg:'Expected final boundary missing error.',logdata:'%{reqbody_error_msg}',severity:2"
 		SecRule MULTIPART_PART_HEADERS:name1 "content-type:.*bad_type" "id:'200002',phase:2,t:none,t:lowercase,deny
 	),
 	match_log => {
@@ -1080,7 +1080,7 @@
 		SecRequestBodyAccess On
 		SecRequestBodyLimitAction ProcessPartial
 		SecRequestBodyLimit 116
-		SecRule REQBODY_ERROR "!\@eq 0" "id:'200001', phase:2,t:none,log,deny,status:400,msg:'Failed to parse request body.',logdata:'%{reqbody_error_msg}',severity:2"
+		SecRule REQBODY_ERROR "\@eq 0" "id:'200001', phase:2,t:none,log,deny,status:400,msg:'Expected final boundary missing error.',logdata:'%{reqbody_error_msg}',severity:2"
 		SecRule MULTIPART_PART_HEADERS:name1 "content-type:.*bad_type" "id:'200002',phase:2,t:none,t:lowercase,deny
 	),
 	match_log => {
@@ -1115,7 +1115,7 @@
 		SecRequestBodyAccess On
 		SecRequestBodyLimitAction ProcessPartial
 		SecRequestBodyLimit 117
-		SecRule REQBODY_ERROR "!\@eq 0" "id:'200001', phase:2,t:none,log,deny,status:400,msg:'Failed to parse request body.',logdata:'%{reqbody_error_msg}',severity:2"
+		SecRule REQBODY_ERROR "\@eq 0" "id:'200001', phase:2,t:none,log,deny,status:400,msg:'Expected final boundary missing error.',logdata:'%{reqbody_error_msg}',severity:2"
 		SecRule MULTIPART_PART_HEADERS:name1 "content-type:.*bad_type" "id:'200002',phase:2,t:none,t:lowercase,deny
 	),
 	match_log => {
@@ -1151,7 +1151,7 @@
 		SecRequestBodyAccess On
 		SecRequestBodyLimitAction ProcessPartial
 		SecRequestBodyLimit 118
-		SecRule REQBODY_ERROR "!\@eq 0" "id:'200001', phase:2,t:none,log,deny,status:400,msg:'Failed to parse request body.',logdata:'%{reqbody_error_msg}',severity:2"
+		SecRule REQBODY_ERROR "\@eq 0" "id:'200001', phase:2,t:none,log,deny,status:400,msg:'Expected final boundary missing error.',logdata:'%{reqbody_error_msg}',severity:2"
 		SecRule MULTIPART_PART_HEADERS:name1 "content-type:.*bad_type" "id:'200002',phase:2,t:none,t:lowercase,deny
 	),
 	match_log => {
@@ -1187,7 +1187,7 @@
 		SecRequestBodyAccess On
 		SecRequestBodyLimitAction ProcessPartial
 		SecRequestBodyLimit 160
-		SecRule REQBODY_ERROR "!\@eq 0" "id:'200001', phase:2,t:none,log,deny,status:400,msg:'Failed to parse request body.',logdata:'%{reqbody_error_msg}',severity:2"
+		SecRule REQBODY_ERROR "\@eq 0" "id:'200001', phase:2,t:none,log,deny,status:400,msg:'Expected final boundary missing error.',logdata:'%{reqbody_error_msg}',severity:2"
 		SecRule MULTIPART_PART_HEADERS:name1 "content-type:.*bad_type" "id:'200002',phase:2,t:none,t:lowercase,deny
 	),
 	match_log => {
@@ -1223,7 +1223,7 @@
 		SecRequestBodyAccess On
 		SecRequestBodyLimitAction ProcessPartial
 		SecRequestBodyLimit 116
-		SecRule REQBODY_ERROR "!\@eq 0" "id:'200001', phase:2,t:none,log,deny,status:400,msg:'Failed to parse request body.',logdata:'%{reqbody_error_msg}',severity:2"
+		SecRule REQBODY_ERROR "\@eq 0" "id:'200001', phase:2,t:none,log,deny,status:400,msg:'Expected final boundary missing error.',logdata:'%{reqbody_error_msg}',severity:2"
 		SecRule MULTIPART_PART_HEADERS "content-type:.*bad_type" "id:'200002',phase:2,t:none,t:lowercase,deny
 	),
 	match_log => {
@@ -1293,7 +1293,7 @@
 		SecRequestBodyAccess On
 		SecRequestBodyLimitAction ProcessPartial
 		SecRequestBodyLimit 205
-		SecRule REQBODY_ERROR "!\@eq 0" "id:'200001', phase:2,t:none,log,deny,status:400,msg:'Failed to parse request body.',logdata:'%{reqbody_error_msg}',severity:2"
+		SecRule REQBODY_ERROR "\@eq 0" "id:'200001', phase:2,t:none,log,deny,status:400,msg:'Expected final boundary missing error.',logdata:'%{reqbody_error_msg}',severity:2"
 		SecRule MULTIPART_PART_HEADERS "content-type:.*bad_type" "id:'200002',phase:2,t:none,t:lowercase,deny
 	),
 	match_log => {
@@ -1478,7 +1478,7 @@
 		SecRequestBodyAccess On
 		SecRequestBodyLimitAction ProcessPartial
 		SecRequestBodyLimit 109
-		SecRule REQBODY_ERROR "!\@eq 0" "id:'200001', phase:2,t:none,log,deny,status:400,msg:'Failed to parse request body.',logdata:'%{reqbody_error_msg}',severity:2"
+		SecRule REQBODY_ERROR "\@eq 0" "id:'200001', phase:2,t:none,log,deny,status:400,msg:'Expected final boundary missing error.',logdata:'%{reqbody_error_msg}',severity:2"
 		SecRule MULTIPART_PART_HEADERS:name1 "content-type:.*bad_type" "id:'200002',phase:2,t:none,t:lowercase,deny
 	),
 	match_log => {
@@ -1512,7 +1512,7 @@
 		SecRequestBodyAccess On
 		SecRequestBodyLimitAction ProcessPartial
 		SecRequestBodyLimit 110
-		SecRule REQBODY_ERROR "!\@eq 0" "id:'200001', phase:2,t:none,log,deny,status:400,msg:'Failed to parse request body.',logdata:'%{reqbody_error_msg}',severity:2"
+		SecRule REQBODY_ERROR "\@eq 0" "id:'200001', phase:2,t:none,log,deny,status:400,msg:'Expected final boundary missing error.',logdata:'%{reqbody_error_msg}',severity:2"
 		SecRule MULTIPART_PART_HEADERS:name1 "content-type:.*bad_type" "id:'200002',phase:2,t:none,t:lowercase,deny
 	),
 	match_log => {
@@ -1546,7 +1546,7 @@
 		SecRequestBodyAccess On
 		SecRequestBodyLimitAction ProcessPartial
 		SecRequestBodyLimit 111
-		SecRule REQBODY_ERROR "!\@eq 0" "id:'200001', phase:2,t:none,log,deny,status:400,msg:'Failed to parse request body.',logdata:'%{reqbody_error_msg}',severity:2"
+		SecRule REQBODY_ERROR "\@eq 0" "id:'200001', phase:2,t:none,log,deny,status:400,msg:'Expected final boundary missing error.',logdata:'%{reqbody_error_msg}',severity:2"
 		SecRule MULTIPART_PART_HEADERS:name1 "content-type:.*bad_type" "id:'200002',phase:2,t:none,t:lowercase,deny
 	),
 	match_log => {
@@ -1580,7 +1580,7 @@
 		SecRequestBodyAccess On
 		SecRequestBodyLimitAction ProcessPartial
 		SecRequestBodyLimit 112
-		SecRule REQBODY_ERROR "!\@eq 0" "id:'200001', phase:2,t:none,log,deny,status:400,msg:'Failed to parse request body.',logdata:'%{reqbody_error_msg}',severity:2"
+		SecRule REQBODY_ERROR "\@eq 0" "id:'200001', phase:2,t:none,log,deny,status:400,msg:'Expected final boundary missing error.',logdata:'%{reqbody_error_msg}',severity:2"
 		SecRule MULTIPART_PART_HEADERS:name1 "content-type:.*bad_type" "id:'200002',phase:2,t:none,t:lowercase,deny
 	),
 	match_log => {
@@ -1615,7 +1615,7 @@
 		SecRequestBodyAccess On
 		SecRequestBodyLimitAction ProcessPartial
 		SecRequestBodyLimit 154
-		SecRule REQBODY_ERROR "!\@eq 0" "id:'200001', phase:2,t:none,log,deny,status:400,msg:'Failed to parse request body.',logdata:'%{reqbody_error_msg}',severity:2"
+		SecRule REQBODY_ERROR "\@eq 0" "id:'200001', phase:2,t:none,log,deny,status:400,msg:'Expected final boundary missing error.',logdata:'%{reqbody_error_msg}',severity:2"
 		SecRule MULTIPART_PART_HEADERS:name1 "content-type:.*bad_type" "id:'200002',phase:2,t:none,t:lowercase,deny
 	),
 	match_log => {
@@ -1650,7 +1650,7 @@
 		SecRequestBodyAccess On
 		SecRequestBodyLimitAction ProcessPartial
 		SecRequestBodyLimit 111
-		SecRule REQBODY_ERROR "!\@eq 0" "id:'200001', phase:2,t:none,log,deny,status:400,msg:'Failed to parse request body.',logdata:'%{reqbody_error_msg}',severity:2"
+		SecRule REQBODY_ERROR "\@eq 0" "id:'200001', phase:2,t:none,log,deny,status:400,msg:'Expected final boundary missing error.',logdata:'%{reqbody_error_msg}',severity:2"
 		SecRule MULTIPART_PART_HEADERS "content-type:.*bad_type" "id:'200002',phase:2,t:none,t:lowercase,deny
 	),
 	match_log => {
@@ -1718,7 +1718,7 @@
 		SecRequestBodyAccess On
 		SecRequestBodyLimitAction ProcessPartial
 		SecRequestBodyLimit 195
-		SecRule REQBODY_ERROR "!\@eq 0" "id:'200001', phase:2,t:none,log,deny,status:400,msg:'Failed to parse request body.',logdata:'%{reqbody_error_msg}',severity:2"
+		SecRule REQBODY_ERROR "\@eq 0" "id:'200001', phase:2,t:none,log,deny,status:400,msg:'Expected final boundary missing error.',logdata:'%{reqbody_error_msg}',severity:2"
 		SecRule MULTIPART_PART_HEADERS "content-type:.*bad_type" "id:'200002',phase:2,t:none,t:lowercase,deny
 	),
 	match_log => {
@@ -1757,7 +1757,7 @@
 		SecRequestBodyAccess On
 		SecRequestBodyLimitAction ProcessPartial
 		SecRequestBodyLimit 196
-		SecRule REQBODY_ERROR "!\@eq 0" "id:'200001', phase:2,t:none,log,deny,status:400,msg:'Failed to parse request body.',logdata:'%{reqbody_error_msg}',severity:2"
+		SecRule REQBODY_ERROR "\@eq 0" "id:'200001', phase:2,t:none,log,deny,status:400,msg:'Expected final boundary missing error.',logdata:'%{reqbody_error_msg}',severity:2"
 		SecRule MULTIPART_PART_HEADERS "content-type:.*bad_type" "id:'200002',phase:2,t:none,t:lowercase,deny
 	),
 	match_log => {

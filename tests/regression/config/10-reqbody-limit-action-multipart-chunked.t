@@ -1027,7 +1027,7 @@
 		)
 	),
 	match_log => {
-		error => [ qr/Check values for test: RE 0, BQ 0, BW 0, DB 0, DA 0, HF 0, LF 0, SM 0, IQ 0, IP 0, IH 0, FL 0, UB 0/, 1],
+		error => [ qr/Check values for test: RE 1, BQ 0, BW 0, DB 0, DA 0, HF 0, LF 0, SM 0, IQ 0, IP 0, IH 0, FL 0, UB 0/, 1],
 		debug => [ qr/Multipart: Allow partial processing of request body/, 1],
 	},
 	match_response => {
@@ -1092,7 +1092,7 @@
 		)
 	),
 	match_log => {
-		error => [ qr/Check values for test: RE 0, BQ 0, BW 0, DB 0, DA 0, HF 0, LF 0, SM 0, IQ 0, IP 0, IH 0, FL 0, UB 0/, 1],
+		error => [ qr/Check values for test: RE 1, BQ 0, BW 0, DB 0, DA 0, HF 0, LF 0, SM 0, IQ 0, IP 0, IH 0, FL 0, UB 0/, 1],
 		debug => [ qr/Multipart: Allow partial processing of request body/, 1],
 	},
 	match_response => {
@@ -1222,7 +1222,7 @@
 		)
 	),
 	match_log => {
-		error => [ qr/Check values for test: RE 0, BQ 0, BW 0, DB 0, DA 0, HF 0, LF 0, SM 0, IQ 0, IP 0, IH 0, FL 0, UB 0/, 1],
+		error => [ qr/Check values for test: RE 1, BQ 0, BW 0, DB 0, DA 0, HF 0, LF 0, SM 0, IQ 0, IP 0, IH 0, FL 0, UB 0/, 1],
 		debug => [ qr/Multipart: Allow partial processing of request body/, 1],
 	},
 	match_response => {
