@@ -1757,7 +1757,7 @@
 		SecRequestBodyAccess On
 		SecRequestBodyLimitAction ProcessPartial
 		SecRequestBodyLimit 196
-		SecRule REQBODY_ERROR "\@eq 0" "id:'200001', phase:2,t:none,log,deny,status:400,msg:'Expected final boundary missing error.',logdata:'%{reqbody_error_msg}',severity:2"
+		SecRule REQBODY_ERROR "!\@eq 0" "id:'200001', phase:2,t:none,log,deny,status:400,msg:'Failed to parse request body.',logdata:'%{reqbody_error_msg}',severity:2"
 		SecRule MULTIPART_PART_HEADERS "content-type:.*bad_type" "id:'200002',phase:2,t:none,t:lowercase,deny
 	),
 	match_log => {
