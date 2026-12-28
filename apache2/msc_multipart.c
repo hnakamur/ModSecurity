@@ -1704,7 +1704,7 @@ int multipart_complete(modsec_rec *msr, char **error_msg) {
                 }
             }
 
-            if (msr->mpd->is_complete == 0 && msr->mpd->allow_process_partial == 0) {
+            if (msr->mpd->is_complete == 0) {
                 /* The body is no longer rejected with a 500 here, so the
                  * error must also reach MULTIPART_STRICT_ERROR, like the
                  * other multipart errors.
