@@ -687,7 +687,7 @@
 		SecDebugLogLevel 9
 		SecRequestBodyAccess On
 		SecRequestBodyLimitAction ProcessPartial
-		SecRequestBodyLimit 59
+		SecRequestBodyLimit 69
 		SecRule REQBODY_ERROR "!\@eq 0" "id:'200001', phase:2,t:none,log,deny,status:400,msg:'Failed to parse request body.',logdata:'%{reqbody_error_msg}',severity:2"
 		SecRule MULTIPART_NAME "bad_name" "id:'200002',phase:2,t:none,deny
 	),
@@ -703,8 +703,11 @@
 			q(
 				--0000
 				Content-Disposition: form-data; name="bad_name"
+
+				a
+				--0000
 			),
-		) . "\r\n" . "a",
+		),
 	),
 },
 {
@@ -745,7 +748,7 @@
 		SecDebugLogLevel 9
 		SecRequestBodyAccess On
 		SecRequestBodyLimitAction ProcessPartial
-		SecRequestBodyLimit 81
+		SecRequestBodyLimit 91
 		SecRule REQBODY_ERROR "!\@eq 0" "id:'200001', phase:2,t:none,log,deny,status:400,msg:'Failed to parse request body.',logdata:'%{reqbody_error_msg}',severity:2"
 		SecRule MULTIPART_FILENAME "bad_filename" "id:'200002',phase:2,t:none,deny
 	),
@@ -761,8 +764,11 @@
 			q(
 				--0000
 				Content-Disposition: form-data; name="name1"; filename="bad_filename"
+
+				a
+				--0000
 			),
-		) . "\r\n" . "a",
+		),
 	),
 },
 {
