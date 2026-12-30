@@ -85,8 +85,6 @@ extern const char *process_command_config(server_rec *s, void *mconfig,
 /* From apache2_config.c */
 extern void *create_directory_config(apr_pool_t *mp, char *path);
 
-#define DRV_MAX_BODY (256 * 1024 * 1024)
-
 static apr_pool_t *drv_pool = NULL;
 static server_rec *drv_server = NULL;
 static apr_file_t *drv_error_fd = NULL;
@@ -138,8 +136,9 @@ ap_filter_rec_t *ap_register_input_filter(const char *name,
         ap_in_filter_func filter_func, ap_init_filter_func filter_init,
         ap_filter_type ftype)
 {
-    struct drv_filter_rec *rec = &drv_filter_recs[drv_filter_rec_count++];
-    assert(drv_filter_rec_count <= DRV_FILTER_MAX);
+    struct drv_filter_rec *rec;
+    if (drv_filter_rec_count >= DRV_FILTER_MAX) return NULL;
+    rec = &drv_filter_recs[drv_filter_rec_count++];
     rec->name = name;
     rec->func.in_func = filter_func;
     rec->init = filter_init;
@@ -151,8 +150,9 @@ ap_filter_rec_t *ap_register_output_filter(const char *name,
         ap_out_filter_func filter_func, ap_init_filter_func filter_init,
         ap_filter_type ftype)
 {
-    struct drv_filter_rec *rec = &drv_filter_recs[drv_filter_rec_count++];
-    assert(drv_filter_rec_count <= DRV_FILTER_MAX);
+    struct drv_filter_rec *rec;
+    if (drv_filter_rec_count >= DRV_FILTER_MAX) return NULL;
+    rec = &drv_filter_recs[drv_filter_rec_count++];
     rec->name = name;
     rec->func.out_func = filter_func;
     rec->init = filter_init;
@@ -163,8 +163,9 @@ ap_filter_rec_t *ap_register_output_filter(const char *name,
 ap_filter_t *ap_add_input_filter(const char *name, void *ctx,
         request_rec *r, conn_rec *c)
 {
-    struct drv_filter *f = &drv_in_filters[drv_in_count++];
-    assert(drv_in_count <= DRV_FILTER_MAX);
+    struct drv_filter *f;
+    if (drv_in_count >= DRV_FILTER_MAX) return NULL;
+    f = &drv_in_filters[drv_in_count++];
     {
         int i;
         f->frec = NULL;
@@ -198,8 +199,9 @@ ap_filter_t *ap_add_input_filter(const char *name, void *ctx,
 ap_filter_t *ap_add_output_filter(const char *name, void *ctx,
         request_rec *r, conn_rec *c)
 {
-    struct drv_filter *f = &drv_out_filters[drv_out_count++];
-    assert(drv_out_count <= DRV_FILTER_MAX);
+    struct drv_filter *f;
+    if (drv_out_count >= DRV_FILTER_MAX) return NULL;
+    f = &drv_out_filters[drv_out_count++];
     {
         int i;
         f->frec = NULL;
@@ -231,7 +233,7 @@ void ap_remove_input_filter(ap_filter_t *f)
 {
     /* Unlink f from the chain of its request, if linked. */
     struct drv_filter *cur, *prev = NULL;
-    if (f == NULL) return;
+    if (f == NULL || f->r == NULL) return;   /* a connection filter has no request */
     cur = (struct drv_filter *)((request_rec *)f->r)->input_filters;
     while (cur != NULL) {
         if ((ap_filter_t *)cur == f) {
@@ -247,7 +249,7 @@ void ap_remove_input_filter(ap_filter_t *f)
 void ap_remove_output_filter(ap_filter_t *f)
 {
     struct drv_filter *cur, *prev = NULL;
-    if (f == NULL) return;
+    if (f == NULL || f->r == NULL) return;   /* a connection filter has no request */
     cur = (struct drv_filter *)((request_rec *)f->r)->output_filters;
     while (cur != NULL) {
         if ((ap_filter_t *)cur == f) {
@@ -434,12 +436,19 @@ static apr_status_t drv_error_bucket_split(apr_bucket *b, apr_size_t point)
     return APR_ENOTIMPL;
 }
 
+static apr_status_t drv_error_bucket_copy(apr_bucket *e, apr_bucket **c)
+{
+    (void)e; (void)c;
+    return APR_ENOTIMPL;
+}
+
 AP_DECLARE_DATA const apr_bucket_type_t ap_bucket_type_error = {
     "ERROR", 5, APR_BUCKET_METADATA,
     drv_error_bucket_destroy,
     drv_error_bucket_read,
     drv_error_bucket_setaside,
-    drv_error_bucket_split
+    drv_error_bucket_split,
+    drv_error_bucket_copy
 };
 
 apr_bucket *ap_bucket_error_create(int error, const char *buf,
@@ -636,7 +645,7 @@ const char *ap_get_server_name(request_rec *r)
         return r->hostname;
     }
     if (getenv("DRV_TRACE") != NULL) {
-        fprintf(stderr, "drv: ap_get_server_name -> fallback '%s' (r=%pp)\n",
+        fprintf(stderr, "drv: ap_get_server_name -> fallback '%s' (r=%p)\n",
             drv_server_name, (void *)r);
     }
     return drv_server_name;
@@ -861,6 +870,14 @@ int apache2_exec(modsec_rec *msr, const char *command, const char **argv,
     pid_t pid;
     int i, status = 0;
 
+    /* The module's APR version populates the CGI environment of the
+     * request before it builds the child environment (apache2_util.c). */
+    ap_add_cgi_vars(r);
+    ap_add_common_vars(r);
+    /* PHP hack, getting around its silly security checks. */
+    apr_table_add(r->subprocess_env, "PATH_TRANSLATED", command);
+    apr_table_add(r->subprocess_env, "REDIRECT_STATUS", "302");
+
     env = ap_create_environment(r->pool, r->subprocess_env);
     if (env == NULL) {
         msr_log(msr, 1, "Exec: Unable to create environment.");
@@ -909,6 +926,10 @@ int apache2_exec(modsec_rec *msr, const char *command, const char **argv,
         }
         execve("/bin/sh", (char * const[]){ (char *)"sh", (char *)"-c",
             cmdline, NULL }, env);
+        /* An execve failure closes the pipe on exit: the parent reads EOF
+         * and logs the same "reading output" error the APR version logs
+         * when its exec'd shell never starts. The exit status itself is
+         * not distinguished (as in the APR version). */
         _exit(127);
     }
 
@@ -956,9 +977,28 @@ int apache2_exec(modsec_rec *msr, const char *command, const char **argv,
         cap += (apr_size_t)n;
         if (cap >= sizeof(buf) - 1) {
             /* The captured output is capped as the APR version's first
-             * read is; soak up the rest. */
+             * read is; soak up the rest, under the same deadline (a script
+             * that never closes its output must not hang the driver). */
             char sink[4096];
-            while (read(pfd[0], sink, sizeof(sink)) > 0) { /* drain */ }
+            int drained_deadline = 0;
+            for (;;) {
+                struct pollfd df = { pfd[0], POLLIN, 0 };
+                int dtmo = (int)((deadline - apr_time_now()) / 1000) + 1;
+                ssize_t dn;
+                if (dtmo <= 0) { drained_deadline = 1; break; }
+                if (poll(&df, 1, dtmo) <= 0) continue;   /* re-check the deadline */
+                dn = read(pfd[0], sink, sizeof(sink));
+                if (dn <= 0) break;   /* EOF or a read error: done */
+            }
+            if (drained_deadline) {
+                kill(pid, SIGKILL);
+                waitpid(pid, &status, 0);
+                close(pfd[0]);
+                msr_log(msr, 1, "Exec: Execution failed while reading output: %s (%s)",
+                    log_escape_nq(r->pool, command),
+                    get_apr_error(r->pool, APR_TIMEUP));
+                return -1;
+            }
             break;
         }
     }
@@ -1008,6 +1048,7 @@ static char *drv_read_file(apr_pool_t *p, const char *fn, apr_size_t *len)
     if (rc != APR_SUCCESS) return NULL;
     rc = apr_file_open(&fd, fn, APR_READ | APR_BINARY, APR_OS_DEFAULT, p);
     if (rc != APR_SUCCESS) return NULL;
+    if (fi.size < 0 || fi.size > (apr_off_t)(APR_INT32_MAX)) return NULL;   /* not a file this driver reads */
     buf = (char *)apr_palloc(p, (apr_size_t)fi.size + 1);
     nbytes = (apr_size_t)fi.size;
     rc = apr_file_read_full(fd, buf, nbytes, NULL);
@@ -1842,8 +1883,12 @@ int main(int argc, const char * const argv[])
 
     /* httpd assigns the module index while loading the module; standalone
      * does the same (see ../standalone/api.c). The per-dir config vector is
-     * indexed by it. */
+     * indexed by it. STANDARD20_MODULE_STUFF initialises the index to -1,
+     * which would make the conn_config vector of the request a one-entry
+     * allocation (and the core's socket a store at cc[-1], an 8-byte heap
+     * underflow), so give the core the next index. */
     security2_module.module_index = 0;
+    core_module.module_index = 1;
     /* register_hooks() pushes the MODSEC_ defines here; httpd creates the
      * array while reading the configuration. */
     ap_server_config_defines = apr_array_make(drv_pool, 1, sizeof(char *));
@@ -1895,7 +1940,7 @@ int main(int argc, const char * const argv[])
     /* register_hooks has registered the hooks; pre_config creates the
      * engine, post_config finishes the start-up. */
 #ifdef DRV_TRACE
-    fprintf(stderr, "drv: pre_config=%pp post_config=%pp fixups=%pp\n",
+    fprintf(stderr, "drv: pre_config=%p post_config=%p fixups=%p\n",
         (void *)hookfn_pre_config, (void *)hookfn_post_config,
         (void *)hookfn_fixups);
 #endif
@@ -1916,15 +1961,27 @@ int main(int argc, const char * const argv[])
         drv_server->timeout = apr_time_from_sec(drv_conf_timeout_sec);
     }
     /* process_command_config re-reads the file itself; persist the filtered
-     * text so the httpd core directives it cannot parse stay out. */
+     * text so the httpd core directives it cannot parse stay out. The
+     * filtered copy goes to a sidecar file: the input file (-c) must stay
+     * intact (it may be a checked-in conf). The engine resolves relative
+     * script paths against the directory of the conf file, and the sidecar
+     * lives in the same directory, so the resolution is unchanged. */
     {
         apr_file_t *f;
-        if (apr_file_open(&f, conf_fn, APR_WRITE | APR_TRUNCATE | APR_CREATE,
+        char *filtered_fn = apr_pstrcat(drv_pool, conf_fn, ".filtered",
+            NULL);
+        if (apr_file_open(&f, filtered_fn, APR_WRITE | APR_TRUNCATE | APR_CREATE,
                 APR_OS_DEFAULT, drv_pool) == APR_SUCCESS)
         {
             apr_size_t wl = strlen(conf_data);
             apr_file_write(f, conf_data, &wl);
             apr_file_close(f);
+            conf_fn = filtered_fn;
+        }
+        else {
+            fprintf(stderr, "Cannot write the filtered conf file: %s\n",
+                filtered_fn);
+            return 2;
         }
     }
     {
@@ -1970,7 +2027,7 @@ int main(int argc, const char * const argv[])
 
     status = drv_run_request(rpool, req_data, req_len, &out_bb);
     if (getenv("DRV_TRACE") != NULL) {
-        fprintf(stderr, "drv: request done, status=%d, bb=%pp\n", status,
+        fprintf(stderr, "drv: request done, status=%d, bb=%p\n", status,
             (void *)out_bb);
     }
 
