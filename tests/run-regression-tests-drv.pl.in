@@ -1,4 +1,4 @@
-#!/usr/bin/perl
+#!@PERL@
 #
 # Run the ModSecurity regression tests without Apache httpd.
 #
@@ -35,7 +35,9 @@ my $UPLOAD_DIR = "$SROOT_DIR/upload";
 my $CONF_DIR = "$SROOT_DIR/conf";
 my $FILES_DIR = "$SROOT_DIR/logs";
 my $DRV = "$SCRIPT_DIR/msc_regression_drv";
-my $HAVE_YAJL = 1;
+# True when the module was built with yajl (SecAuditLogFormat, JSON body
+# processor), as the httpd runner derives it.
+my $HAVE_YAJL = (q(@YAJL_CFLAGS@) =~ m/-DWITH_YAJL\b/) ? 1 : 0;
 
 my $PASSED = 0;
 my $TOTAL = 0;
