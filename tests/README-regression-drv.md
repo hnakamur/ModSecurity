@@ -40,6 +40,10 @@ conf/request files. The driver writes the debug log, the audit log and the
 error log to `tests/regression/server_root/logs/` as the httpd harness does,
 so the `match_log` checks of the test cases work unchanged.
 
+Like `test-regression` for the httpd harness, this is not part of
+`make check` (a full run takes minutes); run `make -C tests
+test-regression-drv` instead.
+
 ## What is covered
 
 Everything the engine does on its own: rules in all five phases, request

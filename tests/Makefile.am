@@ -160,7 +160,6 @@ msc_test_LDFLAGS = @APR_LDFLAGS@ \
 
 check_SCRIPTS = run-unit-tests.pl
 TESTS = $(check_SCRIPTS)
-check_SCRIPTS += run-regression-tests-drv.pl
 
 test: check
 
@@ -169,6 +168,8 @@ test-regression: run-regression-tests.pl
 
 # The regression tests without Apache httpd: the same test cases of
 # tests/regression/, run by msc_regression_drv in process.
+# Like test-regression, this is not part of "make check": a full run
+# takes minutes.
 test-regression-drv: msc_regression_drv run-regression-tests-drv.pl
 	$(PERL) run-regression-tests-drv.pl -T $(abs_builddir)/drv-tmp
 
