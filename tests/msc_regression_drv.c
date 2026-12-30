@@ -97,7 +97,6 @@ static int drv_server_port = 80;
 /* The httpd core "Timeout <n>" directive the test configuration sets. */
 static int drv_conf_timeout_sec = 0;
 static apr_size_t drv_chunk_size = 8192;   /* body bytes per brigade read */
-static int drv_chunked = 0;                /* feed the body as raw chunks */
 static directory_config *drv_dcfg = NULL;
 static request_rec *drv_last_request = NULL;
 static ap_conf_vector_t *drv_per_dir_config = NULL;
@@ -1541,7 +1540,7 @@ static int drv_run_request(apr_pool_t *rpool, const char *req_data,
     c->base_server = drv_server;
     c->local_addr = drv_server->addrs->host_addr;
     c->local_ip = "127.0.0.1";
-    c->local_host = drv_server_name;
+    c->local_host = (char *)drv_server_name;
     c->client_ip = "127.0.0.1";
     c->client_addr = drv_server->addrs->host_addr;
     c->remote_host = NULL;
@@ -1645,6 +1644,8 @@ static int drv_run_request(apr_pool_t *rpool, const char *req_data,
     sink->seen_eos = 0;
     sink->bb = apr_brigade_create(rpool, c->bucket_alloc);
     sinkf = (struct drv_filter *)ap_add_output_filter("DRV_SINK", sink, r, c);
+    (void)srcf; (void)sinkf;   /* the filters are registered; the handles
+                                * are not needed here */
 
     /* Set the body source. */
     drv_body = body;

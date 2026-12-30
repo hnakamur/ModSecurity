@@ -87,7 +87,8 @@ successfully when only such cases are skipped):
   httpd (the real httpd of this environment fails it as well)
 
 The per-case skips are in `%SKIP_FILE`/`%SKIP_CASE` at the top of
-`run-regression-tests-drv.pl`; extend those tables as the driver learns
+`run-regression-tests-drv.pl.in` (the template the generated
+`run-regression-tests-drv.pl` comes from); extend those tables as the driver learns
 more of httpd.
 
 ## Notes on the emulation

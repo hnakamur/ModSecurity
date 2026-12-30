@@ -85,7 +85,8 @@ Usage: $SCRIPT [options] [file [N]]
 
  Options:
   -T dir    Work directory for the generated conf/request files.
-  -j N      Run the test cases in N parallel worker processes.
+  -j N      Run the test files in N parallel worker processes (a value
+            below 2 runs serially).
   -v        Enable verbose output (details on failure).
   -d        Enable debugging output.
   -h        This help.
@@ -295,7 +296,7 @@ sub run_isolated_file {
                   [ $SROOT_DIR . "/data", "$workdir/data" ]) {
         my($src, $dst) = @$pair;
         if (opendir(my $dh, $src)) {
-            for my $f (grep { -f "$src/\$_" } readdir($dh)) {
+            for my $f (grep { -f "$src/$_" } readdir($dh)) {
                 copy("$src/$f", "$dst/$f");
             }
             closedir($dh);
@@ -332,7 +333,7 @@ sub run_isolated_file {
 # the per-case output captured by runfile(), and record nothing else.
 # Prints nothing itself.
 sub run_worker {
-    my($queue_dir, $base_env) = @_;
+    my($queue_dir, $base_env, $fid_cases) = @_;
 
     $WORKER_MODE = 1;
     $| = 1;
@@ -344,6 +345,13 @@ sub run_worker {
         my $fid = $tf;
         $fid =~ s/\.task$//;
         next unless (mkdir("$queue_dir/$fid.lock"));   # claimed by another worker
+        # Record the pid of the worker that owns the file: the main
+        # process checks it when a case of the file produced no result
+        # (a dead worker must not block the run).
+        if (open(my $pf, ">", "$queue_dir/$fid.pid")) {
+            print $pf $$;
+            close($pf);
+        }
 
         open(TF, "<$queue_dir/$tf") or die "no task file\n";
         my $line = <TF>;
@@ -355,11 +363,18 @@ sub run_worker {
         %ENV = %$base_env;
         eval { run_isolated_file($dir, $cfg, $testnum, $workdir); };
         if ($@) {
-            # A worker that died mid-file leaves the cases without result
-            # files; the main process reports them as failed.
+            # The file died mid-way: the cases that produced no result file
+            # yet must be reported as failed, or the main process would
+            # wait for them forever.
             open(my $ef, ">>", "$workdir/worker-error.txt");
             print $ef $@ if ($ef);
             close($ef) if ($ef);
+            for my $cn (@{ $fid_cases->{$fid} || [] }) {
+                next if (-f "$workdir/case-$cn.result");
+                open(my $rf2, ">", "$workdir/case-$cn.result");
+                print $rf2 "PASS\t0\nSKIP\t0\nFAIL\t1\n" if ($rf2);
+                close($rf2) if ($rf2);
+            }
         }
     }
     exit 0;
@@ -368,7 +383,7 @@ sub run_worker {
 # Streams the plan in order: the messages print immediately, a case slot
 # prints its captured output as soon as its result file exists.
 sub stream_results {
-    my($plan, $kidpids) = @_;
+    my($plan, $queue_dir, $kidpids) = @_;
     my($TOTAL_p, $PASSED_p, $SKIPPED_p) = (0, 0, 0);
     my %FILECNT;   # fid => [passed, skipped, failed]
 
@@ -383,26 +398,50 @@ sub stream_results {
             msg(sprintf("Passed: %2d; Failed: %2d", $fp, $ff));
             next;
         }
-        # A case slot: wait for its result.
+        # A case slot: wait for its result. Give up when the worker that
+        # owns the file died without producing it (the pid file in the
+        # queue names the owner), or when every worker is gone.
         my $workdir = $entry->{workdir};
         my $n = $entry->{n};
+        my $owner_pid;
+        if (open(my $pf, "<$queue_dir/$entry->{fid}.pid")) {
+            $owner_pid = <$pf>;
+            close($pf);
+            chomp($owner_pid) if (defined $owner_pid);
+        }
         my $rf;
         while (1) {
             if (open($rf, "<$workdir/case-$n.result")) { last; }
+            my $owner_dead;
+            if (defined $owner_pid) {
+                $owner_dead = (waitpid($owner_pid, WNOHANG) != 0) ? 1 : 0;
+                # A reaped pid that is not our child returns -1; the pid
+                # file belongs to a child of this process, so -1 means the
+                # child is gone (already reaped or never a child).
+            }
             my $alive = 0;
             for my $pid (@$kidpids) { $alive++ if (waitpid($pid, WNOHANG) == 0); }
-            unless ($alive) {
+            if (($owner_dead && !$alive) || (!$alive && !defined $owner_pid)) {
+                $rf = undef;
+                last;
+            }
+            if ($owner_dead && $alive) {
+                # The owner died but other workers live: they will not run
+                # this file (it is claimed). Fail the slot and move on.
                 $rf = undef;
                 last;
             }
             select(undef, undef, undef, 0.05);
         }
         unless (defined $rf) {
-            # Every worker died before this case produced a result.
+            # The worker that owned the file (or every worker) died before
+            # this case produced a result.
             msg(sprintf("%s) case %s: failed (worker died)",
                 sprintf("%3d", $n), $entry->{fid}));
             $TOTAL_p += 1;
-            $FILECNT{$entry->{fid}}[2]++;
+            my $fid = $entry->{fid};
+            $FILECNT{$fid} = [ $FILECNT{$fid}[0], $FILECNT{$fid}[1],
+                ($FILECNT{$fid}[2] || 0) + 1 ];
             next;
         }
         my($pass, $skipped, $failed) = (0, 0, 0);
@@ -444,6 +483,13 @@ sub run_parallel {
     # ones the plan replays).
     remove_tree("$TMP_WORK/queue", glob("$TMP_WORK/file-*"));
     my($plan, $tasks) = build_plan();
+    # The case numbers of every file, for the workers: a file that dies
+    # mid-way must have a result for each of its cases.
+    my %fid_cases;
+    for my $entry (@$plan) {
+        next unless ($entry->{kind} eq "case");
+        push @{ $fid_cases{$entry->{fid}} }, $entry->{n};
+    }
     my $queue_dir = "$TMP_WORK/queue";
     make_path($queue_dir);
     for my $t (@$tasks) {
@@ -459,11 +505,11 @@ sub run_parallel {
     for my $i (1..$PARALLEL) {
         my $pid = fork();
         if (!defined $pid) { quit(1, "fork failed: $!"); }
-        if ($pid == 0) { run_worker($queue_dir, $base_env); }   # never returns
+        if ($pid == 0) { run_worker($queue_dir, $base_env, \%fid_cases); }   # never returns
         push @kids, $pid;
     }
 
-    my($total, $passed, $skipped) = stream_results($plan, \@kids);
+    my($total, $passed, $skipped) = stream_results($plan, $queue_dir, \@kids);
     for my $pid (@kids) { waitpid($pid, 0); }
 
     $TOTAL = $total; $PASSED = $passed; $SKIPPED = $skipped;
