@@ -34,11 +34,20 @@ or just the driver:
     perl run-regression-tests-drv.pl                 # everything
     perl run-regression-tests-drv.pl regression/misc/00-multipart-parser.t
     perl run-regression-tests-drv.pl regression/misc/00-multipart-parser.t 3
+    perl run-regression-tests-drv.pl -j 6            # 6 parallel workers
 
 Options: `-v` verbose, `-d` debug, `-T dir` work directory for the generated
 conf/request files. The driver writes the debug log, the audit log and the
 error log to `tests/regression/server_root/logs/` as the httpd harness does,
 so the `match_log` checks of the test cases work unchanged.
+
+`-j N` runs the cases in N worker processes. The unit of work is a test
+file: the cases of one file can depend on each other (a case reads the
+persistent collection the previous case stored), so they run in one
+worker sequentially, against one set of directories, while different
+files run in parallel. The main process prints the results in the order
+of a serial run (it replays the output each case captured), and the
+final logs are the same as with `-j 1`.
 
 Like `test-regression` for the httpd harness, this is not part of
 `make check` (a full run takes minutes); run `make -C tests

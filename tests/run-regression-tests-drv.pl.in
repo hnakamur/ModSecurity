@@ -13,6 +13,7 @@
 # Syntax: run-regression-tests-drv.pl [options] [file [N]]
 #
 use strict;
+use POSIX qw(WNOHANG);
 use Time::HiRes qw(gettimeofday sleep);
 use File::Spec::Functions qw(rel2abs);
 use File::Basename qw(basename dirname);
@@ -20,6 +21,8 @@ use FileHandle;
 use IPC::Open3 qw(open3);
 use Getopt::Std;
 use Data::Dumper;
+use File::Copy qw(copy);
+use File::Path qw(make_path remove_tree);
 use HTTP::Request;
 use HTTP::Response;
 use URI;
@@ -48,6 +51,12 @@ my %FILE = ();
 my %LUA_COPIED = ();
 my $platform = "apache";
 
+# The parallel mode (-j N) forks workers that run the cases; a worker sets
+# $WORKER_MODE: runfile() then prints nothing but the result lines of its
+# single case (no "Loaded" line, no summaries, no global counters), and
+# quit() dies instead of exiting so that the worker can record the failure.
+my $WORKER_MODE = 0;
+
 # Files whose redirect responses the driver's client follows, the way
 # LWP::UserAgent does for the cases that expect the final response. In
 # the other files the cases match the redirect response itself.
@@ -56,8 +65,11 @@ my %FOLLOW_REDIRECT = (
 );
 
 my %opt;
-getopts('vhdT:', \%opt);
-my $TMP_WORK = $opt{T} || "/tmp/msc-regression-drv-$$";
+getopts('vhdT:j:', \%opt);
+our $TMP_WORK = $opt{T} || "/tmp/msc-regression-drv-$$";   # global: the worker localizes it per case
+# Number of worker processes that run the cases in parallel (-j). The
+# results are printed by the main process in the order of a serial run.
+my $PARALLEL = ($opt{j} && $opt{j} =~ /^\d+$/ && $opt{j} > 1) ? $opt{j} : 1;
 
 if ($opt{d}) {
     $Data::Dumper::Indent = 1;
@@ -73,6 +85,7 @@ Usage: $SCRIPT [options] [file [N]]
 
  Options:
   -T dir    Work directory for the generated conf/request files.
+  -j N      Run the test cases in N parallel worker processes.
   -v        Enable verbose output (details on failure).
   -d        Enable debugging output.
   -h        This help.
@@ -164,6 +177,11 @@ my %SKIP_CASE = (
     },
 );
 
+if ($PARALLEL > 1) {
+    run_parallel();
+    done();
+}
+
 if (defined $ARGV[0]) {
     runfile(dirname($ARGV[0]), basename($ARGV[0]), $ARGV[1]);
     done();
@@ -183,6 +201,273 @@ for my $type (@TYPES) {
 }
 done();
 
+# ---------------------------------------------------------------------------
+# Parallel execution (-j N)
+#
+# The unit of work is a test FILE: the cases of one file can depend on
+# each other (a case reads the persistent collection the previous case
+# stored, a prerun shares a key with the next case), so they must run in
+# one worker, sequentially, against one set of directories. Different
+# files are independent and run in parallel.
+#
+# The main process evaluates every .t file to build the print plan (the
+# "Loaded" line, one replay slot per case and the file summary), writes
+# one queue task per file and forks N workers. A worker claims a file
+# (its lock directory), gives it its own work directory and environment
+# (the logs and the temporary, upload and data directories are per file,
+# seeded with the shared fixtures), runs the cases of the file and writes
+# the output of every case into its own file plus a result record. It
+# prints nothing itself.
+#
+# The main process walks the plan in the order of a serial run and
+# replays each case's captured output as soon as it is available, so the
+# output and the logs are the same as with -j 1.
+# ---------------------------------------------------------------------------
+
+# Builds the print plan and the task list. The plan entries of one file
+# share the fid; the case slots reference the work directory the worker
+# will use.
+sub build_plan {
+    my(@plan, @tasks);
+    my $fid = 0;
+
+    my @files;
+    if (defined $ARGV[0]) {
+        push @files, [ dirname($ARGV[0]), basename($ARGV[0]), $ARGV[1] ];
+    }
+    else {
+        for my $type (@TYPES) {
+            my $dir = "$SCRIPT_DIR/regression/$type";
+            opendir(DIR, "$dir") or quit(1, "Failed to open \"$dir\": $!");
+            my @cfg = grep { /\.t$/ && -f "$dir/$_" } readdir(DIR);
+            closedir(DIR);
+            for my $cfg (sort @cfg) {
+                push @files, [ $dir, $cfg, undef ];
+            }
+        }
+    }
+
+    for my $f (@files) {
+        my($dir, $cfg, $testnum) = @$f;
+        my $fn = "$dir/$cfg";
+        open(CFG, "<$fn") or quit(1, "Failed to open \"$fn\": $!");
+        my @data = <CFG>;
+        close CFG;
+        my $edata = q/@C = (/ . join("", @data) . q/)/;
+        my @C = ();
+        eval $edata;
+        quit(1, "Failed to read test data \"$cfg\": $@") if ($@);
+        unless (@C) {
+            push @plan, { kind => "msg", text => "\nNo tests defined for $fn" };
+            next;
+        }
+        push @plan, { kind => "msg", text => "\nLoaded ".scalar(@C)." tests from $fn" };
+        $fid++;
+        my $workdir = "$TMP_WORK/file-$fid";
+        my $n = 0;
+        my $ncases = 0;
+        for my $t (@C) {
+            $n++;
+            next if (defined $testnum and $n != $testnum);
+            $ncases++;
+            push @plan, { kind => "case", fid => $fid, n => $n,
+                workdir => $workdir };
+        }
+        push @plan, { kind => "filesum", fid => $fid, ncases => $ncases };
+        push @tasks, { fid => $fid, dir => $dir, cfg => $cfg,
+            testnum => $testnum, workdir => $workdir };
+    }
+    return (\@plan, \@tasks);
+}
+
+# Gives a test file its own directories and environment and runs its
+# cases (runfile() writes the per-case output and result files).
+sub run_isolated_file {
+    my($dir, $cfg, $testnum, $workdir) = @_;
+
+    make_path("$workdir/logs");
+    make_path("$workdir/tmp");
+    make_path("$workdir/upload");
+    make_path("$workdir/data");
+    # Seed the per-file temporary and data directories with the shared
+    # fixtures (the small input files the tests read).
+    for my $pair ([ $SROOT_DIR . "/tmp", "$workdir/tmp" ],
+                  [ $SROOT_DIR . "/data", "$workdir/data" ]) {
+        my($src, $dst) = @$pair;
+        if (opendir(my $dh, $src)) {
+            for my $f (grep { -f "$src/\$_" } readdir($dh)) {
+                copy("$src/$f", "$dst/$f");
+            }
+            closedir($dh);
+        }
+    }
+
+    $ENV{TEMP_DIR} = "$workdir/tmp";
+    $ENV{UPLOAD_DIR} = "$workdir/upload";
+    $ENV{DATA_DIR} = "$workdir/data";
+    $ENV{DEBUG_LOG} = "$workdir/logs/modsec_debug.log";
+    $ENV{AUDIT_LOG} = "$workdir/logs/modsec_audit.log";
+    $ENV{ERROR_LOG} = "$workdir/logs/error.log";
+    $ENV{LOGS_DIR} = "$workdir/logs";
+
+    # The .lua files of the tests live next to the conf under httpd; the
+    # engine resolves the relative script paths against the directory of
+    # the conf file (the work directory). The serial runs copy them next
+    # to the conf in runfile(); the workers copy them here, so that the
+    # concurrent runs do not race on the same directory.
+    for my $lua (glob "$CONF_DIR/*.lua") {
+        copy($lua, $workdir);
+    }
+
+    # The conf and the request files of the cases go into the work
+    # directory: runfile() derives their paths from $TMP_WORK, and the
+    # engine resolves the relative script paths (the .lua files the copy
+    # below puts next to the conf) against the directory of the conf
+    # file. The paths must be absolute: the conf files embed them.
+    local $TMP_WORK = File::Spec->rel2abs($workdir);
+    runfile($dir, $cfg, $testnum);
+}
+
+# The worker loop: claim a file (its lock directory), run it isolated with
+# the per-case output captured by runfile(), and record nothing else.
+# Prints nothing itself.
+sub run_worker {
+    my($queue_dir, $base_env) = @_;
+
+    $WORKER_MODE = 1;
+    $| = 1;
+    opendir(QD, $queue_dir) or die "no queue\n";
+    my @taskfiles = grep { /\.task$/ } readdir(QD);
+    closedir(QD);
+
+    for my $tf (sort @taskfiles) {
+        my $fid = $tf;
+        $fid =~ s/\.task$//;
+        next unless (mkdir("$queue_dir/$fid.lock"));   # claimed by another worker
+
+        open(TF, "<$queue_dir/$tf") or die "no task file\n";
+        my $line = <TF>;
+        close TF;
+        chomp($line);
+        my($dir, $cfg, $testnum, $workdir) = split(/\t/, $line);
+        $testnum = undef if (defined $testnum && $testnum eq "");
+
+        %ENV = %$base_env;
+        eval { run_isolated_file($dir, $cfg, $testnum, $workdir); };
+        if ($@) {
+            # A worker that died mid-file leaves the cases without result
+            # files; the main process reports them as failed.
+            open(my $ef, ">>", "$workdir/worker-error.txt");
+            print $ef $@ if ($ef);
+            close($ef) if ($ef);
+        }
+    }
+    exit 0;
+}
+
+# Streams the plan in order: the messages print immediately, a case slot
+# prints its captured output as soon as its result file exists.
+sub stream_results {
+    my($plan, $kidpids) = @_;
+    my($TOTAL_p, $PASSED_p, $SKIPPED_p) = (0, 0, 0);
+    my %FILECNT;   # fid => [passed, skipped, failed]
+
+    for my $entry (@$plan) {
+        if ($entry->{kind} eq "msg") {
+            print "$entry->{text}\n";
+            next;
+        }
+        if ($entry->{kind} eq "filesum") {
+            my($fp, $fs, $ff) = @{ $FILECNT{$entry->{fid}} || [0, 0, 0] };
+            msg(sprintf("Skipped: %2d", $fs)) if ($fs);
+            msg(sprintf("Passed: %2d; Failed: %2d", $fp, $ff));
+            next;
+        }
+        # A case slot: wait for its result.
+        my $workdir = $entry->{workdir};
+        my $n = $entry->{n};
+        my $rf;
+        while (1) {
+            if (open($rf, "<$workdir/case-$n.result")) { last; }
+            my $alive = 0;
+            for my $pid (@$kidpids) { $alive++ if (waitpid($pid, WNOHANG) == 0); }
+            unless ($alive) {
+                $rf = undef;
+                last;
+            }
+            select(undef, undef, undef, 0.05);
+        }
+        unless (defined $rf) {
+            # Every worker died before this case produced a result.
+            msg(sprintf("%s) case %s: failed (worker died)",
+                sprintf("%3d", $n), $entry->{fid}));
+            $TOTAL_p += 1;
+            $FILECNT{$entry->{fid}}[2]++;
+            next;
+        }
+        my($pass, $skipped, $failed) = (0, 0, 0);
+        while (my $l = <$rf>) {
+            my($k, $v) = split(/\t/, $l);
+            chomp($v) if (defined $v);
+            $pass = $v if ($k eq "PASS");
+            $skipped = $v if ($k eq "SKIP");
+            $failed = $v if ($k eq "FAIL");
+        }
+        close($rf);
+        if (open(my $of, "<$workdir/case-$n.out")) {
+            print while (<$of>);
+            close($of);
+        }
+        if (open(my $ef, "<$workdir/case-$n.err")) {
+            print STDERR \$_ while (<$ef>);
+            close($ef);
+        }
+        $TOTAL_p += 1 - $skipped;
+        $PASSED_p += $pass;
+        $SKIPPED_p += $skipped;
+        $FILECNT{$entry->{fid}} = [ $FILECNT{$entry->{fid}}[0] + $pass,
+            $FILECNT{$entry->{fid}}[1] + $skipped,
+            $FILECNT{$entry->{fid}}[2] + $failed ];
+    }
+    return ($TOTAL_p, $PASSED_p, $SKIPPED_p);
+}
+
+sub run_parallel {
+    $| = 1;   # the results stream as the cases finish
+    # The per-file directories carry the paths the conf files embed (the
+    # temporary, upload and data directories); the engine resolves the
+    # relative paths against the directory of the conf file, so they must
+    # be absolute.
+    $TMP_WORK = File::Spec->rel2abs($TMP_WORK);
+    # A previous run with the same -T directory left its per-file results
+    # behind; clear them (the case outputs of this run must be the only
+    # ones the plan replays).
+    remove_tree("$TMP_WORK/queue", glob("$TMP_WORK/file-*"));
+    my($plan, $tasks) = build_plan();
+    my $queue_dir = "$TMP_WORK/queue";
+    make_path($queue_dir);
+    for my $t (@$tasks) {
+        make_path($t->{workdir});
+        open(my $tf, ">", "$queue_dir/$t->{fid}.task");
+        print $tf join("\t", $t->{dir}, $t->{cfg},
+            (defined $t->{testnum} ? $t->{testnum} : ""), $t->{workdir}), "\n";
+        close($tf);
+    }
+
+    my $base_env = { %ENV };
+    my @kids;
+    for my $i (1..$PARALLEL) {
+        my $pid = fork();
+        if (!defined $pid) { quit(1, "fork failed: $!"); }
+        if ($pid == 0) { run_worker($queue_dir, $base_env); }   # never returns
+        push @kids, $pid;
+    }
+
+    my($total, $passed, $skipped) = stream_results($plan, \@kids);
+    for my $pid (@kids) { waitpid($pid, 0); }
+
+    $TOTAL = $total; $PASSED = $passed; $SKIPPED = $skipped;
+}
 
 
 sub runfile {
@@ -217,7 +502,7 @@ sub runfile {
         }
     }
 
-    msg("\nLoaded ".@C." tests from $fn");
+    msg("\nLoaded ".@C." tests from $fn") unless ($WORKER_MODE);
     for my $t (@C) {
         $n++;
         next if (defined $testnum and $n != $testnum);
@@ -227,11 +512,23 @@ sub runfile {
         my $rc = 0;
         my $conf_fn;
         my $req_fn;
+        my $case_skipped = 0;
+        # In a worker, the case writes its own output and result files
+        # (the main process replays them in the serial order).
+        my($oldout, $olderr);
+        if ($WORKER_MODE) {
+            open($oldout, ">&STDOUT") or die "dup stdout: $!\n";
+            open($olderr, ">&STDERR") or die "dup stderr: $!\n";
+            open(STDOUT, ">", "$TMP_WORK/case-$n.out") or die "redirect stdout: $!\n";
+            open(STDERR, ">", "$TMP_WORK/case-$n.err") or die "redirect stderr: $!\n";
+        }
 
         if ($t{skip}) {
             msg(sprintf("%s) %s%s: skipped (%s)", $id, $t{type},
                 (exists($t{comment}) ? " - $t{comment}" : ""), $t{skip}));
             $skipped++;
+            $case_skipped = 1;
+            worker_case_done($n, $rc, $case_skipped, $oldout, $olderr) if ($WORKER_MODE);
             next;
         }
 
@@ -239,6 +536,8 @@ sub runfile {
             msg(sprintf("%s) %s%s: skipped (%s)", $id, $t{type},
                 (exists($t{comment}) ? " - $t{comment}" : ""), $file_skip));
             $skipped++;
+            $case_skipped = 1;
+            worker_case_done($n, $rc, $case_skipped, $oldout, $olderr) if ($WORKER_MODE);
             next;
         }
 
@@ -256,6 +555,8 @@ sub runfile {
             msg(sprintf("%s) %s%s: skipped (%s)", $id, $t{type},
                 (exists($t{comment}) ? " - $t{comment}" : ""), $case_skip));
             $skipped++;
+            $case_skipped = 1;
+            worker_case_done($n, $rc, $case_skipped, $oldout, $olderr) if ($WORKER_MODE);
             next;
         }
 
@@ -264,6 +565,8 @@ sub runfile {
             msg(sprintf("%s) %s%s: skipped (no request)", $id, $t{type},
                 (exists($t{comment}) ? " - $t{comment}" : "")));
             $skipped++;
+            $case_skipped = 1;
+            worker_case_done($n, $rc, $case_skipped, $oldout, $olderr) if ($WORKER_MODE);
             next;
         }
 
@@ -279,7 +582,7 @@ sub runfile {
         # the conf file; the test conf lives in server_root/conf under httpd,
         # where the .lua files of the tests are. Copy them next to the
         # generated conf.
-        unless (exists $LUA_COPIED{$TMP_WORK}) {
+        unless ($WORKER_MODE or exists $LUA_COPIED{$TMP_WORK}) {
             for my $lua (glob "$CONF_DIR/*.lua") {
                 system("cp", $lua, $TMP_WORK);
             }
@@ -490,15 +793,39 @@ sub runfile {
         msg(sprintf("%s) %s%s: %s", $id, $t{type},
             (exists($t{comment}) ? " - $t{comment}" : ""),
             ($rc ? "failed" : "passed")));
+
+        worker_case_done($n, $rc, $case_skipped, $oldout, $olderr) if ($WORKER_MODE);
     }
 
-    $TOTAL += ($testnum ? 1 : $n) - $skipped;
-    $PASSED += $pass;
-    $SKIPPED += $skipped;
+    $TOTAL += ($testnum ? 1 : $n) - $skipped unless ($WORKER_MODE);
+    $PASSED += $pass unless ($WORKER_MODE);
+    $SKIPPED += $skipped unless ($WORKER_MODE);
 
-    msg(sprintf("Skipped: %2d", $skipped)) if ($skipped);
-    msg(sprintf("Passed: %2d; Failed: %2d", $pass,
-        ($testnum ? 1 : $n) - $skipped - $pass));
+    if (!$WORKER_MODE) {
+        msg(sprintf("Skipped: %2d", $skipped)) if ($skipped);
+        msg(sprintf("Passed: %2d; Failed: %2d", $pass,
+            ($testnum ? 1 : $n) - $skipped - $pass));
+    }
+    return ($pass, $skipped, $n);
+}
+
+# A worker calls this at the end of every case: restore the output, and
+# record what the case did for the main process.
+sub worker_case_done {
+    my($n, $rc, $case_skipped, $oldout, $olderr) = @_;
+
+    close(STDOUT);
+    open(STDOUT, ">&", $oldout) or die "restore stdout: $!\n";
+    close($oldout);
+    close(STDERR);
+    open(STDERR, ">&", $olderr) or die "restore stderr: $!\n";
+    close($olderr);
+
+    open(my $rf, ">", "$TMP_WORK/case-$n.result");
+    print $rf "PASS\t" . (($rc == 0 && !$case_skipped) ? 1 : 0) . "\n";
+    print $rf "SKIP\t$case_skipped\n";
+    print $rf "FAIL\t" . (($rc != 0 && !$case_skipped) ? 1 : 0) . "\n";
+    close($rf);
 }
 
 
@@ -799,6 +1126,7 @@ sub quit {
     $ec = 0 unless (defined $_[0]);
 
     msg("$msg") if (defined $msg);
+    die "quit($ec)\n" if ($WORKER_MODE);
 
     exit $ec;
 }
