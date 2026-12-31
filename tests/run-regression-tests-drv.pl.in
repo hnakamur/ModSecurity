@@ -380,6 +380,30 @@ sub run_worker {
     exit 0;
 }
 
+# Appends the log lines the case wrote (the per-case deltas the worker
+# saved, see runfile() and worker_case_done()) to the shared logs, the
+# way the driver appends to them with -j 1. The results are replayed
+# strictly in the order of a serial run, so the shared logs come out in
+# the same order as with -j 1. A case that ran no driver (a skipped
+# one) wrote no delta files.
+sub append_case_logs {
+    my($workdir, $n) = @_;
+
+    for my $key (qw(error audit debug)) {
+        my $case_fn = "$workdir/case-$n-$key.log";
+        my $shared_fn = $ENV{ (uc($key) eq "ERROR") ? "ERROR_LOG"
+            : (uc($key) eq "AUDIT") ? "AUDIT_LOG" : "DEBUG_LOG" };
+        next unless (-f $case_fn);
+        open(my $cf, "<", $case_fn) or die "read log: $!\n";
+        binmode($cf);
+        open(my $sf, ">>", $shared_fn) or die "append log: $!\n";
+        binmode($sf);
+        print $sf $_ while (<$cf>);
+        close($cf);
+        close($sf);
+    }
+}
+
 # Streams the plan in order: the messages print immediately, a case slot
 # prints its captured output as soon as its result file exists.
 sub stream_results {
@@ -435,7 +459,10 @@ sub stream_results {
         }
         unless (defined $rf) {
             # The worker that owned the file (or every worker) died before
-            # this case produced a result.
+            # this case produced a result. The log lines the case managed
+            # to write go to the shared logs (with -j 1 a driver that dies
+            # leaves them there too).
+            append_case_logs($workdir, $n);
             msg(sprintf("%s) case %s: failed (worker died)",
                 sprintf("%3d", $n), $entry->{fid}));
             $TOTAL_p += 1;
@@ -461,6 +488,9 @@ sub stream_results {
             print STDERR \$_ while (<$ef>);
             close($ef);
         }
+        # The logs of the case go to the shared logs at the position of
+        # the case in the serial order (the same files -j 1 appends to).
+        append_case_logs($workdir, $n);
         $TOTAL_p += 1 - $skipped;
         $PASSED_p += $pass;
         $SKIPPED_p += $skipped;
@@ -559,6 +589,10 @@ sub runfile {
         my $conf_fn;
         my $req_fn;
         my $case_skipped = 0;
+        # The positions this case starts at in the logs it matches against
+        # (set by reset_log_fds() below; the worker reports the difference
+        # to the end of the file to the main process after the case).
+        my %log_off = ();
         # In a worker, the case writes its own output and result files
         # (the main process replays them in the serial order).
         my($oldout, $olderr);
@@ -602,7 +636,7 @@ sub runfile {
                 (exists($t{comment}) ? " - $t{comment}" : ""), $case_skip));
             $skipped++;
             $case_skipped = 1;
-            worker_case_done($n, $rc, $case_skipped, $oldout, $olderr) if ($WORKER_MODE);
+            worker_case_done($n, $rc, $case_skipped, $oldout, $olderr, \%log_off) if ($WORKER_MODE);
             next;
         }
 
@@ -650,6 +684,8 @@ sub runfile {
                 $id, $t{type},
                 (exists($t{comment}) ? " - $t{comment}" : "")));
             $skipped++;
+            $case_skipped = 1;
+            worker_case_done($n, $rc, $case_skipped, $oldout, $olderr) if ($WORKER_MODE);
             next;
         }
         open(REQ, ">$req_fn") or die "Failed to open request \"$req_fn\": $!\n";
@@ -661,6 +697,17 @@ sub runfile {
         # LWP::UserAgent does (up to 5 hops): the next request is a GET of
         # the Location header.
         reset_log_fds(\%t);
+        # In a worker, remember where this case starts in the logs it
+        # matches against: the case's own lines are the difference from
+        # here to the end after the case, and the main process appends
+        # them to the shared logs at the position of this case in the
+        # serial order (the way the driver appends to them with -j 1).
+        if ($WORKER_MODE) {
+            for my $key (qw(error audit debug)) {
+                my $fh = $FILE{$key}{fd} or next;
+                $log_off{$key} = [ $FILE{$key}{fn}, sysseek($fh, 0, 1) ];
+            }
+        }
         my $resp_text = "";
         my $resp_err = "";
         my $drc = 0;
@@ -840,7 +887,7 @@ sub runfile {
             (exists($t{comment}) ? " - $t{comment}" : ""),
             ($rc ? "failed" : "passed")));
 
-        worker_case_done($n, $rc, $case_skipped, $oldout, $olderr) if ($WORKER_MODE);
+        worker_case_done($n, $rc, $case_skipped, $oldout, $olderr, \%log_off) if ($WORKER_MODE);
     }
 
     $TOTAL += ($testnum ? 1 : $n) - $skipped unless ($WORKER_MODE);
@@ -855,10 +902,29 @@ sub runfile {
     return ($pass, $skipped, $n);
 }
 
-# A worker calls this at the end of every case: restore the output, and
-# record what the case did for the main process.
+# A worker calls this at the end of every case: save the log lines the
+# case wrote (the difference from the offsets reset_log_fds() sought to,
+# see runfile()), restore the output, and record what the case did for
+# the main process.
 sub worker_case_done {
-    my($n, $rc, $case_skipped, $oldout, $olderr) = @_;
+    my($n, $rc, $case_skipped, $oldout, $olderr, $log_off) = @_;
+
+    if (defined $log_off) {
+        for my $key (qw(error audit debug)) {
+            my($fn, $off) = @{ $log_off->{$key} || [] };
+            next unless (defined $fn && defined $off);
+            open(my $lf, "<", $fn) or next;
+            binmode($lf);
+            sysseek($lf, $off, 0);
+            my $data = "";
+            while (my $d = <$lf>) { $data .= $d; }
+            close($lf);
+            open(my $df, ">", "$TMP_WORK/case-$n-$key.log") or die "write log delta: $!\n";
+            binmode($df);
+            print $df $data;
+            close($df);
+        }
+    }
 
     close(STDOUT);
     open(STDOUT, ">&", $oldout) or die "restore stdout: $!\n";

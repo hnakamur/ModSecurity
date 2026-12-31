@@ -46,8 +46,9 @@ file: the cases of one file can depend on each other (a case reads the
 persistent collection the previous case stored), so they run in one
 worker sequentially, against one set of directories, while different
 files run in parallel. The main process prints the results in the order
-of a serial run (it replays the output each case captured), and the
-final logs are the same as with `-j 1`.
+of a serial run (it replays the output each case captured) and appends
+the logs each case wrote to `tests/regression/server_root/logs/`, so
+the shared logs come out the same as with `-j 1`.
 
 Like `test-regression` for the httpd harness, this is not part of
 `make check` (a full run takes minutes); run `make -C tests
