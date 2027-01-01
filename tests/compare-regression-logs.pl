@@ -129,7 +129,15 @@ my @labels = map { "$_ (" . ($raw ? "date ignored" : "normalized") . ")" }
     @files;
 system("diff", "-u", "--label", $labels[0], "--label", $labels[1],
     $tmp[0], $tmp[1]);
-my $rc = $? >> 8;
+my $rc = $?;
+# A diff killed by a signal would report the same output with $? >> 8 == 0:
+# only a normal exit carries the comparison verdict.
+if ($? & 127) {
+    print STDERR "diff died on signal " . ($? & 127) . "\n";
+    unlink @tmp;
+    exit 2;
+}
+$rc = $rc >> 8;
 unlink @tmp;
 die "diff failed\n" if ($rc > 1);
 print "The logs are the same",

@@ -177,9 +177,9 @@ ap_filter_t *ap_add_input_filter(const char *name, void *ctx,
         }
         if (f->frec == NULL) {
             /* Unregistered: make a record so the name stays valid. */
+            if (drv_filter_rec_count >= DRV_FILTER_MAX) return NULL;
             struct drv_filter_rec *rec =
                 &drv_filter_recs[drv_filter_rec_count++];
-            assert(drv_filter_rec_count <= DRV_FILTER_MAX);
             rec->name = name;
             rec->init = NULL;
             rec->ftype = AP_FTYPE_RESOURCE;
@@ -212,9 +212,9 @@ ap_filter_t *ap_add_output_filter(const char *name, void *ctx,
             }
         }
         if (f->frec == NULL) {
+            if (drv_filter_rec_count >= DRV_FILTER_MAX) return NULL;
             struct drv_filter_rec *rec =
                 &drv_filter_recs[drv_filter_rec_count++];
-            assert(drv_filter_rec_count <= DRV_FILTER_MAX);
             rec->name = name;
             rec->init = NULL;
             rec->ftype = AP_FTYPE_RESOURCE;
@@ -286,6 +286,7 @@ apr_status_t ap_get_brigade(ap_filter_t *filter, apr_bucket_brigade *bb,
     apr_size_t n;
 
     if (bb == NULL) return APR_EGENERAL;
+    if (f == NULL || f->frec == NULL) return APR_EGENERAL;
     apr_brigade_cleanup(bb);
 
     /* A MODSECURITY_IN filter forwards what the engine stored: the
@@ -312,6 +313,7 @@ apr_status_t ap_get_brigade(ap_filter_t *filter, apr_bucket_brigade *bb,
     }
 
     /* Bottom filter: raw body source. */
+    if (readbytes <= 0) return APR_EINVAL;
     if (drv_body_pos >= drv_body_len) {
         e = apr_bucket_eos_create(bb->bucket_alloc);
         APR_BRIGADE_INSERT_TAIL(bb, e);
@@ -396,6 +398,7 @@ apr_status_t ap_pass_brigade(ap_filter_t *filter, apr_bucket_brigade *bb)
     struct drv_filter *f = (struct drv_filter *)filter;
     struct drv_filter_rec *rec;
     if (f == NULL) return APR_SUCCESS;
+    if (f->frec == NULL) return APR_EGENERAL;
     rec = (struct drv_filter_rec *)f->frec;
     if (rec->func.out_func == NULL) return APR_EGENERAL;
     return rec->func.out_func(filter, bb);
@@ -532,14 +535,19 @@ static void drv_log_write(const request_rec *r, const char *level_name,
     char escaped[8192];
     apr_size_t nbytes = 0;
     apr_time_exp_t tm;
+    int gmtoff_h, gmtoff_m;
 
     if (drv_error_fd == NULL) return;
     apr_time_exp_lt(&tm, apr_time_now());
+    gmtoff_h = (int)(tm.tm_gmtoff / 3600);
+    gmtoff_m = (int)((tm.tm_gmtoff % 3600) / 60);
+    if (gmtoff_m < 0) gmtoff_m = -gmtoff_m;
     apr_snprintf(ts, sizeof(ts),
-        "[%02d/%s/%04d:%02d:%02d:%02d %+05d]",
+        "[%02d/%s/%04d:%02d:%02d:%02d %+03d%02d]",
         tm.tm_mday,
         apr_month_snames[tm.tm_mon],
-        tm.tm_year + 1900, tm.tm_hour, tm.tm_min, tm.tm_sec, tm.tm_gmtoff / 3600);
+        tm.tm_year + 1900, tm.tm_hour, tm.tm_min, tm.tm_sec,
+        gmtoff_h, gmtoff_m);
     drv_escape_errorlog(escaped, sizeof(escaped), msg);
     apr_snprintf(line, sizeof(line), "%s [%s] [pid %lu] %s\n",
         ts, level_name, (unsigned long)getpid(), escaped);
@@ -690,25 +698,53 @@ const char *ap_get_server_banner(void)
 
 const char *ap_get_status_line(int status)
 {
-    /* The statuses the tests use; anything else falls back generically. */
+    /* The statuses the tests use; anything else falls back generically.
+     * The reason phrases are httpd's (http_protocol.c). */
     switch (status) {
         case 100: return "100 Continue";
+        case 101: return "101 Switching Protocols";
         case 200: return "200 OK";
+        case 201: return "201 Created";
+        case 202: return "202 Accepted";
+        case 203: return "203 Non-Authoritative Information";
+        case 204: return "204 No Content";
+        case 205: return "205 Reset Content";
+        case 206: return "206 Partial Content";
+        case 300: return "300 Multiple Choices";
         case 301: return "301 Moved Permanently";
         case 302: return "302 Found";
+        case 303: return "303 See Other";
+        case 304: return "304 Not Modified";
+        case 305: return "305 Use Proxy";
+        case 307: return "307 Temporary Redirect";
+        case 308: return "308 Permanent Redirect";
         case 400: return "400 Bad Request";
         case 401: return "401 Unauthorized";
+        case 402: return "402 Payment Required";
         case 403: return "403 Forbidden";
         case 404: return "404 Not Found";
         case 405: return "405 Method Not Allowed";
+        case 406: return "406 Not Acceptable";
+        case 407: return "407 Proxy Authentication Required";
         case 408: return "408 Request Time-out";
+        case 409: return "409 Conflict";
+        case 410: return "410 Gone";
+        case 411: return "411 Length Required";
+        case 412: return "412 Precondition Failed";
         case 413: return "413 Request Entity Too Large";
         case 414: return "414 Request-URI Too Long";
+        case 415: return "415 Unsupported Media Type";
+        case 416: return "416 Requested Range Not Satisfiable";
         case 417: return "417 Expectation Failed";
+        case 418: return "418 I'm a teapot";
+        case 422: return "422 Unprocessable Entity";
+        case 429: return "429 Too Many Requests";
         case 500: return "500 Internal Server Error";
         case 501: return "501 Method Not Implemented";
         case 502: return "502 Bad Gateway";
         case 503: return "503 Service Unavailable";
+        case 504: return "504 Gateway Time-out";
+        case 505: return "505 HTTP Version Not Supported";
         default: {
             static char buf[32];
             apr_snprintf(buf, sizeof(buf), "%d Status", status);
@@ -1003,7 +1039,10 @@ int apache2_exec(modsec_rec *msr, const char *command, const char **argv,
         }
     }
     close(pfd[0]);
-    waitpid(pid, &status, 0);
+    {
+        int w;
+        do { w = waitpid(pid, &status, 0); } while (w < 0 && errno == EINTR);
+    }
 
     if (cap == 0) {
         /* Nothing arrived before EOF: the same message the APR version
@@ -1051,9 +1090,11 @@ static char *drv_read_file(apr_pool_t *p, const char *fn, apr_size_t *len)
     if (fi.size < 0 || fi.size > (apr_off_t)(APR_INT32_MAX)) return NULL;   /* not a file this driver reads */
     buf = (char *)apr_palloc(p, (apr_size_t)fi.size + 1);
     nbytes = (apr_size_t)fi.size;
-    rc = apr_file_read_full(fd, buf, nbytes, NULL);
+    /* The real length read: a file that shrank (or a concurrent rewrite)
+     * must not leave the tail of the buffer uninitialized. */
+    rc = apr_file_read_full(fd, buf, nbytes, &nbytes);
     apr_file_close(fd);
-    if (rc != APR_SUCCESS && rc != APR_EOF) return NULL;
+    if (rc != APR_SUCCESS) return NULL;
     buf[nbytes] = '\0';
     if (len != NULL) *len = nbytes;
     return buf;
@@ -1113,7 +1154,10 @@ static int drv_line_is_block(const char *line)
     if (*s != '<') return 0;
     for (i = 0; drv_block_directives[i] != NULL; i++) {
         size_t n = strlen(drv_block_directives[i]);
-        if (strncasecmp(s, drv_block_directives[i], n) == 0) return 1;
+        /* The section name ends at the whitespace or the '>' of the
+         * opener: "<FilesX" is not the "<Files" section. */
+        if (strncasecmp(s, drv_block_directives[i], n) == 0
+            && (s[n] == ' ' || s[n] == '\t' || s[n] == '>')) return 1;
     }
     return 0;
 }
@@ -1468,6 +1512,44 @@ static int drv_serve_response(request_rec *r, struct drv_sink *sink)
     }
 
     path = apr_pstrcat(r->pool, drv_htdocs, uri, NULL);
+    /* httpd normalizes the URI path before it walks the directories; a
+     * ".." segment would leave $HTDOCS (the file is served to stdout).
+     * Decode-safe check: the %2e form decodes in apr_uri_parse already,
+     * so the raw path only needs the ".." segment check. */
+    {
+        const char *seg = uri;
+        while (seg != NULL) {
+            seg = strstr(seg, "..");
+            if (seg == NULL) break;
+            /* A ".." that is a whole path segment (httpd's normalize). */
+            if ((seg == uri || seg[-1] == '/')
+                && (seg[2] == '\0' || seg[2] == '/' || seg[2] == '?'))
+            {
+                status = HTTP_BAD_REQUEST;
+                body = apr_pstrdup(r->pool,
+                    "<!DOCTYPE HTML PUBLIC \"-//IETF//DTD HTML 2.0//EN\">\n"
+                    "<html><head><title>400 Bad Request</title></head><body>\n"
+                    "<h1>Bad Request</h1>\n<p>Your browser sent a request that "
+                    "this server could not understand.<br />\n</p>\n"
+                    "</body></html>\n");
+                blen = strlen(body);
+                r->status = status;
+                {
+                    apr_bucket_brigade *ebb = apr_brigade_create(r->pool,
+                        r->connection->bucket_alloc);
+                    apr_bucket *ee = apr_bucket_pool_create(body, blen,
+                        r->pool, r->connection->bucket_alloc);
+                    APR_BRIGADE_INSERT_TAIL(ebb, ee);
+                    ee = apr_bucket_eos_create(r->connection->bucket_alloc);
+                    APR_BRIGADE_INSERT_TAIL(ebb, ee);
+                    ap_pass_brigade(r->output_filters, ebb);
+                }
+                r->content_type = NULL;
+                return (sink->status != 0) ? sink->status : status;
+            }
+            seg += 2;
+        }
+    }
     body = drv_read_body_file(r->pool, path, &blen);
     if (body == NULL) {
         status = HTTP_NOT_FOUND;
@@ -1502,7 +1584,8 @@ static int drv_serve_response(request_rec *r, struct drv_sink *sink)
      * applies the default type, so a file response without an explicit
      * type reaches it with NULL ("null" in the mime table matches).
      * Set the type for the printed response after the pass. */
-    const char *drv_ct = (body != NULL) ? drv_content_type_for(uri)
+    const char *drv_ct = (status == HTTP_OK)
+        ? drv_content_type_for(uri)
         : "text/html; charset=iso-8859-1";
 
     /* httpd's HTTP header filter adds Content-Length for a body whose
@@ -1782,6 +1865,11 @@ static void drv_print_response(apr_pool_t *p, apr_bucket_brigade *bb,
         printf("Content-Type: %s\r\n", r->content_type);
     }
     printf("\r\n");
+    /* HEAD answers with the headers only (httpd's default handler). */
+    if (r->method != NULL && strcmp(r->method, "HEAD") == 0) {
+        fflush(stdout);
+        return;
+    }
     for (b = APR_BRIGADE_FIRST(bb);
          b != APR_BRIGADE_SENTINEL(bb);
          b = APR_BUCKET_NEXT(b))

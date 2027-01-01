@@ -22,11 +22,20 @@ request of the case over the network. `msc_regression_drv` and
 
 ## Build
 
-    ./configure && make
+The driver is a `check_PROGRAMS` binary: `make` alone does not build it
+(it is built by `make check`, which does not run it), so build it
+explicitly:
 
-or just the driver:
-
+    ./configure
     make -C tests msc_regression_drv
+
+or run the suite, which builds it:
+
+    make -C tests test-regression-drv
+
+A fresh clone needs the generated build files first (`./autogen.sh`,
+like the module itself); the generated `run-regression-tests-drv.pl`
+comes out of `configure` (`tests/run-regression-tests-drv.pl.in`).
 
 ## Run
 
@@ -50,9 +59,11 @@ of a serial run (it replays the output each case captured) and appends
 the logs each case wrote to `tests/regression/server_root/logs/`, so
 the shared logs come out the same as with `-j 1`.
 
-Like `test-regression` for the httpd harness, this is not part of
+Like `test-regression` for the httpd harness, this is not run by
 `make check` (a full run takes minutes); run `make -C tests
-test-regression-drv` instead.
+test-regression-drv` instead. The driver itself is a `check_PROGRAMS`
+binary, so `make check` builds it (and fails on a build error) without
+running it.
 
 ## What is covered
 
@@ -70,9 +81,10 @@ successfully when only such cases are skipped):
 
 * `ErrorDocument` and httpd internal redirects
   (`misc/10-phases-errordocument.t`, `misc/10-phases-internal-redirect.t`)
-* `mod_proxy` (`action/10-redirect-proxy-target.t`)
-* `mod_log_config` (`misc/40-log-handler.t`, the LogFormat case of
-  `action/00-meta.t`)
+* `mod_proxy` (`action/10-redirect-proxy-target.t`, the five proxy
+  cases of `action/00-disruptive-actions.t`)
+* `mod_log_config` (`misc/40-log-handler.t`, the three LogFormat cases
+  of `action/00-meta.t`)
 * `mod_cgid` (`misc/10-error-log-pool.t`)
 * `mod_cache`/`mod_headers` and `ForceType`
   (`config/10-hash-engine.t`, `config/10-response-content-type-whitespace.t`)
@@ -80,9 +92,10 @@ successfully when only such cases are skipped):
   `action/10-exec.t`
 * `SecChroot` (`config/20-chroot.t`)
 * httpd subrequests (`misc/10-rsub.t`)
-* the proxied response cases of `config/10-response-directives.t` and
-  `config/10-body-limit-action-detectiononly.t` (they need a mod_proxy
-  backend whose response arrives without a `Content-Length`), and the
+* the proxied response cases of `config/10-response-directives.t`
+  (`mod_proxy`), the `SecResponseBodyLimitAction` cases of
+  `config/10-body-limit-action-detectiononly.t` whose response has no
+  `Content-Length` (a mod_proxy backend), and the
   `ProcessPartial (phase 4 deny)` case of `10-response-directives.t`,
   whose expectation depends on the httpd bucket layout of the running
   httpd (the real httpd of this environment fails it as well)

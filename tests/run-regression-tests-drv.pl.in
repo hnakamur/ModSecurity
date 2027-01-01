@@ -26,6 +26,8 @@ use File::Path qw(make_path remove_tree);
 use HTTP::Request;
 use HTTP::Response;
 use URI;
+use URI::Escape qw(uri_unescape);
+use MIME::Base64 qw(encode_base64);
 
 my @TYPES = qw(config misc action target rule);
 my $SCRIPT = basename($0);
@@ -56,6 +58,18 @@ my $platform = "apache";
 # single case (no "Loaded" line, no summaries, no global counters), and
 # quit() dies instead of exiting so that the worker can record the failure.
 my $WORKER_MODE = 0;
+
+# The saved STDOUT/STDERR of a worker case: drv_redirect_output() stores
+# them, drv_restore_output() puts them back (also on the failure paths,
+# where worker_case_done() is not reached).
+my $SAVED_OUT;
+my $SAVED_ERR;
+# The seconds a case slot waits for its result file before the worker is
+# declared stuck (a hung worker would be waited for forever otherwise).
+# The worker is killed and the remaining slots of its file fail; override
+# with DRV_CASE_WAIT_TIMEOUT.
+my $CASE_WAIT_TIMEOUT = $ENV{DRV_CASE_WAIT_TIMEOUT} || 900;
+my %TIMED_OUT_FILES = ();
 
 # Files whose redirect responses the driver's client follows, the way
 # LWP::UserAgent does for the cases that expect the final response. In
@@ -141,26 +155,29 @@ my %SKIP_FILE = (
 # Some individual cases of the files above (and of the others) are usable:
 # this is per-case skip by comment for the mixed files.
 my %SKIP_CASE = (
-    "config/10-audit-directives.t" => {
-        # none: the whole file works without httpd
-    },
-    "misc/10-multipart-unfinished-upload.t" => {
-        # works
-    },
     "config/10-response-directives.t" => {
         # The proxied cases need mod_proxy (a backend response without a
         # Content-Length, arriving in several brigades); the phase 4 deny
         # case depends on the httpd bucket layout (a single data bucket
         # never goes over the limit, matching the real httpd of this
-        # environment, see the file's expectations).
-        "proxied response in several brigades" => "needs mod_proxy",
-        "reverse proxy, several brigades" => "needs mod_proxy",
-        "Reject (no Content-Length)" => "needs mod_proxy",
-        "ProcessPartial (phase 4 deny)" => "depends on the httpd bucket layout",
+        # environment, see the file's expectations). The keys are the full
+        # comments of the cases, matched exactly: a substring match would
+        # skip unrelated cases that share its words.
+        "SecResponseBodyLimitAction ProcessPartial (phase 4 deny)" =>
+            "depends on the httpd bucket layout",
+        "SecResponseBodyLimitAction ProcessPartial (proxied response in several brigades)" =>
+            "needs mod_proxy",
+        "SecResponseBodyLimitAction ProcessPartial (reverse proxy, several brigades, phase 4 deny)" =>
+            "needs mod_proxy",
+        "SecResponseBodyLimitAction Reject (no Content-Length)" =>
+            "needs mod_proxy",
     },
     "action/00-disruptive-actions.t" => {
-        "proxy in phase" => "needs mod_proxy",
-        "nocanon proxy" => "needs mod_proxy",
+        "proxy in phase:1 (get)" => "needs mod_proxy",
+        "nocanon proxy in phase:1 (get)" => "needs mod_proxy",
+        "proxy in phase:2 (get)" => "needs mod_proxy",
+        "proxy in phase:3 (get)" => "needs mod_proxy",
+        "proxy in phase:4 (get)" => "needs mod_proxy",
     },
     "action/10-exec.t" => {
         "exec twice in phase 2 with PATH_INFO denied by the server" => "needs httpd access control",
@@ -168,8 +185,10 @@ my %SKIP_CASE = (
         "\@inspectFile on FILES_TMPNAMES in two rules, PATH_INFO denied by the server" => "needs httpd access control",
     },
     "config/10-body-limit-action-detectiononly.t" => {
-        "SecResponseBodyLimit (partial body with prepend)" => "needs httpd ErrorDocument",
-        "no Content-Length" => "needs mod_proxy",
+        "DetectionOnly, SecResponseBodyLimitAction Reject, then SecRuleEngine On (no Content-Length): the response is rejected" =>
+            "needs mod_proxy",
+        "DetectionOnly, SecResponseBodyLimitAction Reject from a child context (no Content-Length): the response is not interrupted" =>
+            "needs mod_proxy",
     },
     "action/00-meta.t" => {
         "RULE macro in a LogFormat" => "needs mod_log_config",
@@ -267,6 +286,10 @@ sub build_plan {
         my $workdir = "$TMP_WORK/file-$fid";
         my $n = 0;
         my $ncases = 0;
+        if (defined $testnum && ($testnum < 1 || $testnum > scalar(@C))) {
+            quit(1, "Test number $testnum is out of range: " .
+                scalar(@C) . " tests defined in $fn");
+        }
         for my $t (@C) {
             $n++;
             next if (defined $testnum and $n != $testnum);
@@ -345,6 +368,10 @@ sub run_worker {
         my $fid = $tf;
         $fid =~ s/\.task$//;
         next unless (mkdir("$queue_dir/$fid.lock"));   # claimed by another worker
+        # Fail fast on a stale claim: a previous run of this queue may have
+        # left a lock behind if its worker was killed between the mkdir and
+        # the pid write. The pid file names a live process of THIS run; a
+        # claim with no pid file (or a dead one) is stale.
         # Record the pid of the worker that owns the file: the main
         # process checks it when a case of the file produced no result
         # (a dead worker must not block the run).
@@ -366,6 +393,11 @@ sub run_worker {
             # The file died mid-way: the cases that produced no result file
             # yet must be reported as failed, or the main process would
             # wait for them forever.
+            # Restore the saved output handles first: a die between the
+            # redirect of runfile() and worker_case_done() leaves STDOUT
+            # and STDERR pointing at the dead case's files, and the
+            # failure below (and any later case) would write into them.
+            drv_restore_output();
             open(my $ef, ">>", "$workdir/worker-error.txt");
             print $ef $@ if ($ef);
             close($ef) if ($ef);
@@ -422,39 +454,63 @@ sub stream_results {
             msg(sprintf("Passed: %2d; Failed: %2d", $fp, $ff));
             next;
         }
-        # A case slot: wait for its result. Give up when the worker that
-        # owns the file died without producing it (the pid file in the
-        # queue names the owner), or when every worker is gone.
         my $workdir = $entry->{workdir};
         my $n = $entry->{n};
-        my $owner_pid;
-        if (open(my $pf, "<$queue_dir/$entry->{fid}.pid")) {
-            $owner_pid = <$pf>;
-            close($pf);
-            chomp($owner_pid) if (defined $owner_pid);
+        # A previous slot of this file timed out: its worker was stuck
+        # (and killed if its pid was known). Fail this slot at once.
+        if ($TIMED_OUT_FILES{$entry->{fid}}) {
+            append_case_logs($workdir, $n);
+            msg(sprintf("%s) case %s: failed (worker stuck)",
+                sprintf("%3d", $n), $entry->{fid}));
+            $TOTAL_p += 1;
+            my $fid = $entry->{fid};
+            $FILECNT{$fid} = [ $FILECNT{$fid}[0], $FILECNT{$fid}[1],
+                ($FILECNT{$fid}[2] || 0) + 1 ];
+            next;
         }
         my $rf;
+        my $waited = 0;
         while (1) {
             if (open($rf, "<$workdir/case-$n.result")) { last; }
+            # The worker records its pid when it claims the file; the file
+            # may be empty in the window between the (truncating) open and
+            # the print. Re-read it in every round: an empty read must not
+            # be mistaken for a dead owner, and a worker that dies before
+            # writing its pid must still be detected (via the workers that
+            # remain or the timeout below).
+            my $owner_pid;
+            if (open(my $pf, "<$queue_dir/$entry->{fid}.pid")) {
+                my $line = <$pf>;
+                close($pf);
+                $owner_pid = $line if (defined $line && $line =~ /^\d+\s*$/);
+                chomp($owner_pid) if (defined $owner_pid);
+            }
             my $owner_dead;
             if (defined $owner_pid) {
                 $owner_dead = (waitpid($owner_pid, WNOHANG) != 0) ? 1 : 0;
-                # A reaped pid that is not our child returns -1; the pid
-                # file belongs to a child of this process, so -1 means the
-                # child is gone (already reaped or never a child).
+                # A pid that is not our child returns -1: the pid file
+                # names a child of this process, so -1 means the owner is
+                # gone (already reaped or never claimed).
             }
             my $alive = 0;
             for my $pid (@$kidpids) { $alive++ if (waitpid($pid, WNOHANG) == 0); }
-            if (($owner_dead && !$alive) || (!$alive && !defined $owner_pid)) {
+            # A live but stuck owner would be waited for forever: give up
+            # on the slot after DRV_CASE_WAIT_TIMEOUT seconds.
+            if ($owner_dead
+                || (!$alive && !defined $owner_pid)
+                || ($waited >= $CASE_WAIT_TIMEOUT && $alive > 0))
+            {
+                if ($waited >= $CASE_WAIT_TIMEOUT && $alive > 0) {
+                    # The owner is alive but stuck. Kill it so that the
+                    # remaining slots of its other files fail fast too,
+                    # and remember the file (its later slots fail at once).
+                    kill('KILL', $owner_pid) if (defined $owner_pid);
+                    $TIMED_OUT_FILES{$entry->{fid}} = 1;
+                }
                 $rf = undef;
                 last;
             }
-            if ($owner_dead && $alive) {
-                # The owner died but other workers live: they will not run
-                # this file (it is claimed). Fail the slot and move on.
-                $rf = undef;
-                last;
-            }
+            $waited += 0.05;
             select(undef, undef, undef, 0.05);
         }
         unless (defined $rf) {
@@ -485,7 +541,7 @@ sub stream_results {
             close($of);
         }
         if (open(my $ef, "<$workdir/case-$n.err")) {
-            print STDERR \$_ while (<$ef>);
+            print STDERR $_ while (<$ef>);
             close($ef);
         }
         # The logs of the case go to the shared logs at the position of
@@ -510,8 +566,10 @@ sub run_parallel {
     $TMP_WORK = File::Spec->rel2abs($TMP_WORK);
     # A previous run with the same -T directory left its per-file results
     # behind; clear them (the case outputs of this run must be the only
-    # ones the plan replays).
-    remove_tree("$TMP_WORK/queue", glob("$TMP_WORK/file-*"));
+    # ones the plan replays). The results live in this run's own queue
+    # directory: a shared -T must not lose the files of another run.
+    my $queue_dir = "$TMP_WORK/queue-$$";
+    remove_tree($queue_dir);
     my($plan, $tasks) = build_plan();
     # The case numbers of every file, for the workers: a file that dies
     # mid-way must have a result for each of its cases.
@@ -520,7 +578,6 @@ sub run_parallel {
         next unless ($entry->{kind} eq "case");
         push @{ $fid_cases{$entry->{fid}} }, $entry->{n};
     }
-    my $queue_dir = "$TMP_WORK/queue";
     make_path($queue_dir);
     for my $t (@$tasks) {
         make_path($t->{workdir});
@@ -595,12 +652,8 @@ sub runfile {
         my %log_off = ();
         # In a worker, the case writes its own output and result files
         # (the main process replays them in the serial order).
-        my($oldout, $olderr);
         if ($WORKER_MODE) {
-            open($oldout, ">&STDOUT") or die "dup stdout: $!\n";
-            open($olderr, ">&STDERR") or die "dup stderr: $!\n";
-            open(STDOUT, ">", "$TMP_WORK/case-$n.out") or die "redirect stdout: $!\n";
-            open(STDERR, ">", "$TMP_WORK/case-$n.err") or die "redirect stderr: $!\n";
+            drv_redirect_output($n);
         }
 
         if ($t{skip}) {
@@ -608,7 +661,7 @@ sub runfile {
                 (exists($t{comment}) ? " - $t{comment}" : ""), $t{skip}));
             $skipped++;
             $case_skipped = 1;
-            worker_case_done($n, $rc, $case_skipped, $oldout, $olderr) if ($WORKER_MODE);
+            worker_case_done($n, $rc, $case_skipped) if ($WORKER_MODE);
             next;
         }
 
@@ -617,18 +670,18 @@ sub runfile {
                 (exists($t{comment}) ? " - $t{comment}" : ""), $file_skip));
             $skipped++;
             $case_skipped = 1;
-            worker_case_done($n, $rc, $case_skipped, $oldout, $olderr) if ($WORKER_MODE);
+            worker_case_done($n, $rc, $case_skipped) if ($WORKER_MODE);
             next;
         }
 
-        # Per-case skip (the mixed files).
+        # Per-case skip (the mixed files). The key is the full comment of
+        # the case, matched exactly: a substring match would skip unrelated
+        # cases that share its words.
         my $case_skip;
         if (exists $SKIP_CASE{"$base"}) {
             my $sk = $SKIP_CASE{"$base"};
-            for my $ck (keys %$sk) {
-                if (($t{comment} || "") =~ /\Q$ck\E/) {
-                    $case_skip = $sk->{$ck};
-                }
+            if (exists $sk->{$t{comment} || ""}) {
+                $case_skip = $sk->{$t{comment}};
             }
         }
         if (defined $case_skip) {
@@ -636,7 +689,7 @@ sub runfile {
                 (exists($t{comment}) ? " - $t{comment}" : ""), $case_skip));
             $skipped++;
             $case_skipped = 1;
-            worker_case_done($n, $rc, $case_skipped, $oldout, $olderr, \%log_off) if ($WORKER_MODE);
+            worker_case_done($n, $rc, $case_skipped, \%log_off) if ($WORKER_MODE);
             next;
         }
 
@@ -646,7 +699,7 @@ sub runfile {
                 (exists($t{comment}) ? " - $t{comment}" : "")));
             $skipped++;
             $case_skipped = 1;
-            worker_case_done($n, $rc, $case_skipped, $oldout, $olderr) if ($WORKER_MODE);
+            worker_case_done($n, $rc, $case_skipped) if ($WORKER_MODE);
             next;
         }
 
@@ -685,7 +738,7 @@ sub runfile {
                 (exists($t{comment}) ? " - $t{comment}" : "")));
             $skipped++;
             $case_skipped = 1;
-            worker_case_done($n, $rc, $case_skipped, $oldout, $olderr) if ($WORKER_MODE);
+            worker_case_done($n, $rc, $case_skipped) if ($WORKER_MODE);
             next;
         }
         open(REQ, ">$req_fn") or die "Failed to open request \"$req_fn\": $!\n";
@@ -740,7 +793,11 @@ sub runfile {
                 ? HTTP::Response->parse($resp_text) : undef;
             $hop_resp = HTTP::Response->new(500, "Internal Server Error")
                 unless (defined $hop_resp);
-            if ($hop_resp->is_redirect && $hops < 5
+            # Follow the redirect the way LWP::UserAgent does: 301/302/303/
+            # 307/308 (303 always GETs; 301/302/307/308 keep the method and
+            # the body of a POST), up to max_redirect (7) hops, the Location
+            # resolved against the response base (the request URI).
+            if ($hop_resp->is_redirect && $hops < 7
                 && defined $hop_resp->header("Location")
                 && $FOLLOW_REDIRECT{$base})
             {
@@ -754,8 +811,27 @@ sub runfile {
                 if (defined $uri->host && $uri->host eq $ENV{SERVER_NAME}
                     && $uri->port == $ENV{SERVER_PORT})
                 {
-                    $req_obj = HTTP::Request->new(GET => $uri,
+                    my $code = $hop_resp->code;
+                    # LWP::UserAgent: 303 always GETs; 302 turns a method
+                    # other than GET/HEAD into GET; 301/307/308 keep the
+                    # method and the body of the original request. The
+                    # Host and Cookie headers of the referral are dropped.
+                    my $method = "GET";
+                    my $body = "";
+                    if (ref $req_base eq "HTTP::Request" && $code != 303) {
+                        $method = uc($req_base->method);
+                        if (($code == 302)
+                            && $method ne "GET" && $method ne "HEAD")
+                        {
+                            $method = "GET";
+                        }
+                        if ($method ne "GET" && $method ne "HEAD") {
+                            $body = $req_base->content // "";
+                        }
+                    }
+                    $req_obj = HTTP::Request->new($method => $uri,
                         [ "User-Agent" => "ModSecurity Regression Tests/1.2.3" ]);
+                    $req_obj->content($body) if (length $body);
                     $hops++;
                     next;
                 }
@@ -887,7 +963,7 @@ sub runfile {
             (exists($t{comment}) ? " - $t{comment}" : ""),
             ($rc ? "failed" : "passed")));
 
-        worker_case_done($n, $rc, $case_skipped, $oldout, $olderr, \%log_off) if ($WORKER_MODE);
+        worker_case_done($n, $rc, $case_skipped, \%log_off) if ($WORKER_MODE);
     }
 
     $TOTAL += ($testnum ? 1 : $n) - $skipped unless ($WORKER_MODE);
@@ -906,8 +982,40 @@ sub runfile {
 # case wrote (the difference from the offsets reset_log_fds() sought to,
 # see runfile()), restore the output, and record what the case did for
 # the main process.
+# A worker redirects the output of one case into per-case files: the main
+# process replays them in the serial order. The saved handles live in
+# $SAVED_OUT/$SAVED_ERR so that a die on any path (worker_case_done()
+# included) can put them back (drv_restore_output(), run_worker()).
+sub drv_redirect_output {
+    my($n) = @_;
+
+    drv_restore_output() if (defined $SAVED_OUT or defined $SAVED_ERR);
+    open($SAVED_OUT, ">&STDOUT") or die "dup stdout: $!\n";
+    open($SAVED_ERR, ">&STDERR") or die "dup stderr: $!\n";
+    open(STDOUT, ">", "$TMP_WORK/case-$n.out") or die "redirect stdout: $!\n";
+    open(STDERR, ">", "$TMP_WORK/case-$n.err") or die "redirect stderr: $!\n";
+}
+
+sub drv_restore_output {
+    return unless (defined $SAVED_OUT);
+    close(STDOUT);
+    open(STDOUT, ">&", $SAVED_OUT) or die "restore stdout: $!\n";
+    close($SAVED_OUT);
+    $SAVED_OUT = undef;
+    if (defined $SAVED_ERR) {
+        close(STDERR);
+        open(STDERR, ">&", $SAVED_ERR) or die "restore stderr: $!\n";
+        close($SAVED_ERR);
+        $SAVED_ERR = undef;
+    }
+}
+
+# A worker calls this at the end of every case: save the log lines the
+# case wrote (the difference from the offsets reset_log_fds() sought to,
+# see runfile()), restore the output, and record what the case did for
+# the main process.
 sub worker_case_done {
-    my($n, $rc, $case_skipped, $oldout, $olderr, $log_off) = @_;
+    my($n, $rc, $case_skipped, $log_off) = @_;
 
     if (defined $log_off) {
         for my $key (qw(error audit debug)) {
@@ -926,12 +1034,7 @@ sub worker_case_done {
         }
     }
 
-    close(STDOUT);
-    open(STDOUT, ">&", $oldout) or die "restore stdout: $!\n";
-    close($oldout);
-    close(STDERR);
-    open(STDERR, ">&", $olderr) or die "restore stderr: $!\n";
-    close($olderr);
+    drv_restore_output();
 
     open(my $rf, ">", "$TMP_WORK/case-$n.result");
     print $rf "PASS\t" . (($rc == 0 && !$case_skipped) ? 1 : 0) . "\n";
@@ -953,6 +1056,7 @@ sub serialize_request {
         return unless (defined $r);
     }
 
+    my $raw_auth;
     if (ref $r eq "HTTP::Request") {
         # Emit the request exactly as LWP::UserAgent sends it over the wire
         # (captured from LWP 6.81): origin-form request line, then TE,
@@ -961,11 +1065,21 @@ sub serialize_request {
         my $method = $r->method;
         my $uri = $r->uri;
         my $path = $uri->path_query;
-        $path = "/" if ($path eq "");
+        # LWP::Protocol::http prefixes the request target with "/" unless
+        # it already starts with one ("?x=1", "x" -> "/?x=1", "/x").
+        $path = "/$path" if ($path !~ m{^/});
         my $host = $uri->host;
         my $port = $uri->port;
-        $host .= ":$port" unless ($uri->canonical->port == $uri->default_port
-            && $host !~ /:/);
+        # LWP sends the URL authority as the Host header: user:pass@ is
+        # stripped into an Authorization header and an IPv6 literal keeps
+        # its brackets ($uri->host strips them, host_port does not).
+        my $hhost = $uri->authority;
+        if ($hhost =~ s/^([^\@]*)\@//) {   # user:pass@ -> Authorization
+            $raw_auth = "Basic " . encode_base64(
+                join(":", map { URI::Escape::uri_unescape($_) }
+                    split(":", $1, 2)), "");
+        }
+        $host = $hhost;
         # A request that carries its own Host header sends it as is (LWP
         # does not overwrite it).
         if (defined( my $rhost = $r->header("Host") )) {
@@ -982,8 +1096,10 @@ sub serialize_request {
         $r->headers->scan(sub {
             my($k, $v) = @_;
             return if ($k =~ /^(?:Host|User-Agent|Content-Length|TE|Connection)$/i);
+            $v =~ s/\n/ /g;   # as LWP's header scan does
             $raw .= "$k: $v\r\n";
         });
+        $raw .= "Authorization: $raw_auth\r\n" if (defined $raw_auth);
         if (defined $body && length($body)) {
             $raw .= "Content-Length: " . length($body) . "\r\n";
         }

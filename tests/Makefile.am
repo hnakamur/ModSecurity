@@ -34,9 +34,12 @@ msc_test_SOURCES = msc_test.c \
 
 # The regression test driver that runs the requests in process, without
 # Apache httpd (used by run-regression-tests-drv.pl). It links the module
-# sources themselves (apache2_io.c, apache2_util.c, apache2_config.c and
-# mod_security2.c on top of the engine files msc_test uses) and stands in
-# for the httpd core functions they call.
+# sources themselves (apache2_io.c, apache2_config.c and mod_security2.c
+# on top of the engine files msc_test uses) and stands in for the httpd
+# core functions they call. apache2_util.c comes in through
+# drv_exec_wrap.c, which compiles it with apache2_exec() renamed (the
+# driver provides its own POSIX version; adding apache2_util.c directly
+# would define apache2_exec twice).
 msc_regression_drv_SOURCES = msc_regression_drv.c \
     ../apache2/acmp.c \
     ../apache2/apache2_config.c \

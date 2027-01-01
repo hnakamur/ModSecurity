@@ -116,5 +116,6 @@ tests/*.pl
 !tests/compare-regression-logs.pl
 tests/*.trs
 tests/*.log
-
+tests/msc_regression_drv
+tests/drv-tmp/
 
